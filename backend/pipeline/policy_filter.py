@@ -7,6 +7,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel
 
+from backend.config import get_resource_root
+
 DEFAULT_POLICY_PATH = (
     Path(__file__).resolve().parent.parent / "policies" / "tiktok_shop_vn.yaml"
 )
@@ -29,7 +31,12 @@ class PolicyViolation(BaseModel):
 
 
 def _resolve_policy_path(policy_path: Path | None) -> Path:
-    return Path(policy_path).resolve() if policy_path is not None else DEFAULT_POLICY_PATH
+    if policy_path is not None:
+        return Path(policy_path).resolve()
+    bundled = get_resource_root() / "backend" / "policies" / "tiktok_shop_vn.yaml"
+    if bundled.is_file():
+        return bundled
+    return DEFAULT_POLICY_PATH
 
 
 def load_policy_rules(policy_path: Path | None = None) -> list[dict[str, Any]]:

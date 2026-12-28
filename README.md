@@ -13,7 +13,20 @@
   - **Chặng 2 (Final Video & TikTok Shop Policy QA):** Xem & nghe toàn bộ `final.mp4`, định tuyến sửa tự động (thoại vi phạm → TTS, watermark → crop/frame, rung/biến hình → hạ motion). Chặn cứng nút Xuất `.mp4` và `.zip` nếu vi phạm chính sách cứng (`policy_blocked`); cổng xác nhận rõ ràng nếu chỉ còn cảnh báo mềm (`+0 win_score`).
 - **Giao diện 1 màn hình cố định chuẩn Apple HIG / Cupertino:** Gói gọn trên khung desktop `100dvh` không cuộn dọc trang, hỗ trợ **Light / Dark mode**, native `<dialog closedby="any">`, và popover `Gần đây` theo dõi job `Đang chạy` / `Gián đoạn`.
 
-## Chạy nhanh (Demo Mode — không tốn credit)
+## Tải bản cài đặt sẵn (dùng thử ngay — không cần Node.js)
+
+Tải bản mới nhất tại **[GitHub Releases](https://github.com/tody-agent/videolab/releases/latest)**:
+
+| Nền tảng | File tải về | Cách mở |
+|---|---|---|
+| 🍎 **macOS Apple Silicon (M1–M4)** | `VideoLab-Studio-v*-macOS-AppleSilicon.dmg` | Mở `.dmg`, kéo **VideoLab Studio** vào `Applications` |
+| 🍎 **macOS Intel** | `VideoLab-Studio-v*-macOS-Intel.dmg` | Mở `.dmg`, kéo **VideoLab Studio** vào `Applications` |
+| 🍎 **macOS Portable 1-Click** | `VideoLab-Studio-v*-macOS-portable.zip` | Giải nén → mở `Install & Start VideoLab.command` |
+| 🪟 **Windows 10/11 (64-bit)** | `VideoLab-Studio-v*-Windows-x64-Setup.exe` | Chạy trình cài đặt 1-click |
+
+> **Lưu ý mở lần đầu trên macOS:** Vì ứng dụng mã nguồn mở chưa ký chứng chỉ Apple Developer, lần đầu hãy chuột phải → **Open** (hoặc chạy `xattr -dr com.apple.quarantine "/Applications/VideoLab Studio.app"`).
+
+## Chạy nhanh từ mã nguồn (Demo Mode — không tốn credit)
 
 Yêu cầu: `python3` (3.12+), `node` (22+), `pnpm`, `ffmpeg` & `ffprobe`.
 

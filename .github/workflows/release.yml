@@ -1,0 +1,269 @@
+name: Release Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ github.event.inputs.tag }}" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            VER=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+            TAG="v${VER}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  macos-dmg:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: AppleSilicon
+          - runner: macos-15-intel
+            arch: Intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend SPA
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend build
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pyinstaller
+
+      - name: Generate Cupertino app icons
+        run: python packaging/generate_icons.py
+
+      - name: Build VideoLab Studio.app
+        run: pyinstaller --clean --noconfirm packaging/videolab.spec
+
+      - name: Smoke-test frozen macOS app bundle
+        run: |
+          VIDEOLAB_DATA_DIR="/tmp/videolab-smoke-${{ matrix.arch }}" \
+            "./dist/VideoLab Studio.app/Contents/MacOS/VideoLabStudio" --check
+
+      - name: Package macOS DMG installer
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          rm -rf dist/dmg-stage
+          mkdir -p dist/dmg-stage
+          cp -R "dist/VideoLab Studio.app" dist/dmg-stage/
+          ln -s /Applications dist/dmg-stage/Applications
+          hdiutil create \
+            -volname "VideoLab Studio" \
+            -srcfolder dist/dmg-stage \
+            -ov -format UDZO \
+            "dist/VideoLab-Studio-v${VERSION}-macOS-${ARCH}.dmg"
+          ls -lh "dist/VideoLab-Studio-v${VERSION}-macOS-${ARCH}.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}-dmg
+          path: dist/VideoLab-Studio-v*.dmg
+
+  windows-installer:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend SPA
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend build
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pyinstaller
+
+      - name: Generate app icons
+        run: python packaging/generate_icons.py
+
+      - name: Build VideoLabStudio.exe
+        run: pyinstaller --clean --noconfirm packaging/videolab.spec
+
+      - name: Smoke-test frozen Windows executable
+        shell: pwsh
+        run: |
+          $env:VIDEOLAB_DATA_DIR = Join-Path $env:TEMP "videolab-smoke-win"
+          & ".\dist\VideoLabStudio\VideoLabStudio.exe" --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows Portable ZIP and Setup EXE
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          Compress-Archive -Path ".\dist\VideoLabStudio\*" `
+            -DestinationPath ".\dist\VideoLab-Studio-v${env:VERSION}-Windows-x64-portable.zip" `
+            -Force
+
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $candidate = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) {
+              $iscc = Get-Command $candidate
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = Get-Command "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          }
+          & $iscc.Source "/DAppVersion=${env:VERSION}" "packaging\windows_installer.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist\VideoLab-Studio-v*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-installers
+          path: |
+            dist/VideoLab-Studio-v*-Windows-x64-Setup.exe
+            dist/VideoLab-Studio-v*-Windows-x64-portable.zip
+
+  portable-bundle:
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend SPA
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend build
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build macOS 1-click Portable ZIP
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: python packaging/build_portable.py --out-dir dist --version "${VERSION}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-portable-zip
+          path: dist/VideoLab-Studio-v*-macOS-portable.zip
+
+  publish-release:
+    needs: [meta, macos-dmg, windows-installer, portable-bundle]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-artifacts
+          sha256sum VideoLab-Studio-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          cat > /tmp/release_notes.md << 'EOF'
+          ## VideoLab Studio — TikTok Affiliate Video Studio
+
+          Bản cài đặt dùng thử chính thức cho **macOS (Apple Silicon & Intel)** và **Windows 10/11**.
+
+          ### Chọn file tải về
+          | Nền tảng | File cài đặt | Ghi chú |
+          |---|---|---|
+          | 🍎 **macOS Apple Silicon (M1–M4)** | `VideoLab-Studio-v${VERSION}-macOS-AppleSilicon.dmg` | Mở `.dmg`, kéo **VideoLab Studio** vào `Applications` |
+          | 🍎 **macOS Intel** | `VideoLab-Studio-v${VERSION}-macOS-Intel.dmg` | Mở `.dmg`, kéo **VideoLab Studio** vào `Applications` |
+          | 🍎 **macOS Portable 1-Click** | `VideoLab-Studio-v${VERSION}-macOS-portable.zip` | Giải nén & mở `Install & Start VideoLab.command` (không cần Node.js) |
+          | 🪟 **Windows 10/11 (64-bit)** | `VideoLab-Studio-v${VERSION}-Windows-x64-Setup.exe` | Trình cài đặt 1-click, tự tạo shortcut Desktop & Start Menu |
+          | 🪟 **Windows Portable** | `VideoLab-Studio-v${VERSION}-Windows-x64-portable.zip` | Giải nén & chạy `VideoLabStudio.exe` |
+
+          ### Lưu ý mở lần đầu trên macOS (app mã nguồn mở chưa ký Apple Developer)
+          Nếu macOS cảnh báo chưa xác minh nhà phát triển, mở **Terminal** và chạy:
+          ```bash
+          xattr -dr com.apple.quarantine "/Applications/VideoLab Studio.app"
+          ```
+          *(Hoặc chuột phải vào ứng dụng → chọn **Open** → bấm **Open**).*
+
+          ### Dùng thử ngay không tốn credit
+          - Mở ứng dụng → chọn chế độ **Demo nhanh** ở Bước 1 → dán 1 link TikTok bất kỳ → bấm **Tạo video ngay**.
+          - Để tạo video AI thật bằng Google Flow + Antigravity CLI, cài thêm `brew install ffmpeg`, `uv tool install 'gflow-cli[tts,chain]'`, chạy `gflow auth login --browser chrome`, và kiểm tra trạng thái trong tab **Kết nối & Tín dụng**.
+          EOF
+          sed -i "s/\${VERSION}/${VERSION}/g" /tmp/release_notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/* --clobber
+            gh release edit "$TAG" --title "VideoLab Studio ${TAG}" --notes-file /tmp/release_notes.md
+          else
+            gh release create "$TAG" release-artifacts/* \
+              --title "VideoLab Studio ${TAG}" \
+              --notes-file /tmp/release_notes.md
+          fi

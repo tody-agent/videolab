@@ -10,3 +10,8 @@ backend/data/
 *.db
 *.db-shm
 *.db-wal
+/build/
+/dist/
+packaging/assets/*.icns
+packaging/assets/*.ico
+packaging/assets/*.png
