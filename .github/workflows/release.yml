@@ -37,13 +37,92 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-  macos-dmg:
+  portable-bundle:
     needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend SPA
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend build
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build macOS 1-click Portable ZIP
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: python packaging/build_portable.py --out-dir dist --version "${VERSION}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-portable-zip
+          path: dist/VideoLab-Studio-v*-macOS-portable.zip
+
+      - name: Publish Release with macOS Portable ZIP immediately
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          cat > /tmp/release_notes.md << 'EOF'
+          ## VideoLab Studio — TikTok Affiliate Video Studio
+
+          Bản cài đặt dùng thử chính thức cho **macOS (Apple Silicon & Intel)** và **Windows 10/11**.
+
+          ### Chọn file tải về
+          | Nền tảng | File cài đặt | Ghi chú |
+          |---|---|---|
+          | 🍎 **macOS Portable 1-Click (khuyên dùng thử nhanh)** | `VideoLab-Studio-v${VERSION}-macOS-portable.zip` | Giải nén → mở `Install & Start VideoLab.command` (đã build sẵn UI, không cần Node.js) |
+          | 🍎 **macOS Apple Silicon (M1–M4)** | `VideoLab-Studio-v${VERSION}-macOS-AppleSilicon.dmg` | Mở `.dmg`, kéo **VideoLab Studio** vào `Applications` |
+          | 🍎 **macOS Intel** | `VideoLab-Studio-v${VERSION}-macOS-Intel.dmg` | Mở `.dmg`, kéo **VideoLab Studio** vào `Applications` |
+          | 🪟 **Windows 10/11 (64-bit)** | `VideoLab-Studio-v${VERSION}-Windows-x64-Setup.exe` | Trình cài đặt 1-click, tự tạo shortcut Desktop & Start Menu |
+          | 🪟 **Windows Portable** | `VideoLab-Studio-v${VERSION}-Windows-x64-portable.zip` | Giải nén & chạy `VideoLabStudio.exe` |
+
+          ### Lưu ý mở lần đầu trên macOS (app mã nguồn mở chưa ký Apple Developer)
+          Nếu macOS cảnh báo chưa xác minh nhà phát triển, mở **Terminal** và chạy:
+          ```bash
+          # Với bản .dmg kéo vào Applications:
+          xattr -dr com.apple.quarantine "/Applications/VideoLab Studio.app"
+
+          # Hoặc với bản Portable giải nén trong Downloads:
+          xattr -cr ~/Downloads/VideoLab-Studio
+          ```
+          *(Hoặc chuột phải vào ứng dụng → chọn **Open** → bấm **Open**).*
+
+          ### Dùng thử ngay không tốn credit
+          - Mở ứng dụng → chọn chế độ **Demo nhanh** ở Bước 1 → dán 1 link TikTok bất kỳ → bấm **Tạo video ngay**.
+          - Để tạo video AI thật bằng Google Flow + Antigravity CLI, cài thêm `brew install ffmpeg`, `uv tool install 'gflow-cli[tts,chain]'`, chạy `gflow auth login --browser chrome`, và kiểm tra trạng thái trong tab **Kết nối & Tín dụng**.
+          EOF
+          sed -i "s/\${VERSION}/${VERSION}/g" /tmp/release_notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/VideoLab-Studio-v*-macOS-portable.zip --clobber
+            gh release edit "$TAG" --title "VideoLab Studio ${TAG}" --notes-file /tmp/release_notes.md
+          else
+            gh release create "$TAG" dist/VideoLab-Studio-v*-macOS-portable.zip \
+              --title "VideoLab Studio ${TAG}" \
+              --notes-file /tmp/release_notes.md
+          fi
+
+  macos-dmg:
+    needs: [meta, portable-bundle]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-latest
             arch: AppleSilicon
           - runner: macos-15-intel
             arch: Intel
@@ -105,8 +184,14 @@ jobs:
           name: macos-${{ matrix.arch }}-dmg
           path: dist/VideoLab-Studio-v*.dmg
 
+      - name: Upload macOS DMG to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: gh release upload "$TAG" dist/VideoLab-Studio-v*.dmg --clobber
+
   windows-installer:
-    needs: meta
+    needs: [meta, portable-bundle]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -176,94 +261,13 @@ jobs:
             dist/VideoLab-Studio-v*-Windows-x64-Setup.exe
             dist/VideoLab-Studio-v*-Windows-x64-portable.zip
 
-  portable-bundle:
-    needs: meta
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Build frontend SPA
-        run: |
-          pnpm --dir frontend install --frozen-lockfile
-          pnpm --dir frontend build
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Build macOS 1-click Portable ZIP
-        env:
-          VERSION: ${{ needs.meta.outputs.version }}
-        run: python packaging/build_portable.py --out-dir dist --version "${VERSION}"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-portable-zip
-          path: dist/VideoLab-Studio-v*-macOS-portable.zip
-
-  publish-release:
-    needs: [meta, macos-dmg, windows-installer, portable-bundle]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: release-artifacts
-          merge-multiple: true
-
-      - name: Generate SHA256SUMS
-        run: |
-          cd release-artifacts
-          sha256sum VideoLab-Studio-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Create or update GitHub Release
+      - name: Upload Windows installers to GitHub Release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.meta.outputs.tag }}
-          VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          cat > /tmp/release_notes.md << 'EOF'
-          ## VideoLab Studio — TikTok Affiliate Video Studio
-
-          Bản cài đặt dùng thử chính thức cho **macOS (Apple Silicon & Intel)** và **Windows 10/11**.
-
-          ### Chọn file tải về
-          | Nền tảng | File cài đặt | Ghi chú |
-          |---|---|---|
-          | 🍎 **macOS Apple Silicon (M1–M4)** | `VideoLab-Studio-v${VERSION}-macOS-AppleSilicon.dmg` | Mở `.dmg`, kéo **VideoLab Studio** vào `Applications` |
-          | 🍎 **macOS Intel** | `VideoLab-Studio-v${VERSION}-macOS-Intel.dmg` | Mở `.dmg`, kéo **VideoLab Studio** vào `Applications` |
-          | 🍎 **macOS Portable 1-Click** | `VideoLab-Studio-v${VERSION}-macOS-portable.zip` | Giải nén & mở `Install & Start VideoLab.command` (không cần Node.js) |
-          | 🪟 **Windows 10/11 (64-bit)** | `VideoLab-Studio-v${VERSION}-Windows-x64-Setup.exe` | Trình cài đặt 1-click, tự tạo shortcut Desktop & Start Menu |
-          | 🪟 **Windows Portable** | `VideoLab-Studio-v${VERSION}-Windows-x64-portable.zip` | Giải nén & chạy `VideoLabStudio.exe` |
-
-          ### Lưu ý mở lần đầu trên macOS (app mã nguồn mở chưa ký Apple Developer)
-          Nếu macOS cảnh báo chưa xác minh nhà phát triển, mở **Terminal** và chạy:
-          ```bash
-          xattr -dr com.apple.quarantine "/Applications/VideoLab Studio.app"
-          ```
-          *(Hoặc chuột phải vào ứng dụng → chọn **Open** → bấm **Open**).*
-
-          ### Dùng thử ngay không tốn credit
-          - Mở ứng dụng → chọn chế độ **Demo nhanh** ở Bước 1 → dán 1 link TikTok bất kỳ → bấm **Tạo video ngay**.
-          - Để tạo video AI thật bằng Google Flow + Antigravity CLI, cài thêm `brew install ffmpeg`, `uv tool install 'gflow-cli[tts,chain]'`, chạy `gflow auth login --browser chrome`, và kiểm tra trạng thái trong tab **Kết nối & Tín dụng**.
-          EOF
-          sed -i "s/\${VERSION}/${VERSION}/g" /tmp/release_notes.md
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-artifacts/* --clobber
-            gh release edit "$TAG" --title "VideoLab Studio ${TAG}" --notes-file /tmp/release_notes.md
-          else
-            gh release create "$TAG" release-artifacts/* \
-              --title "VideoLab Studio ${TAG}" \
-              --notes-file /tmp/release_notes.md
-          fi
+          gh release upload $env:TAG `
+            dist\VideoLab-Studio-v*-Windows-x64-Setup.exe `
+            dist\VideoLab-Studio-v*-Windows-x64-portable.zip `
+            --clobber
