@@ -1,0 +1,133 @@
+version: 1
+locale: vi-VN
+description: >-
+  Chính sách kiểm duyệt ngôn từ TikTok Shop Việt Nam cho kịch bản tiếp thị liên kết.
+  Tất cả câu gợi ý thay thế phải tự nhiên, chia sẻ trải nghiệm cá nhân và vượt qua chính bộ lọc này.
+
+rules:
+  - id: abs_guarantee_cure
+    category: absolute_claim
+    severity: hard
+    patterns:
+      - '\bcam\s+kết\s+(khỏi|hết|hiệu\s+quả|trắng|giảm|sạch)(?:\s+\d+\s*%)?(?:\s+sau\s+\d+\s*(?:ngày|giờ|tuần|lần))?'
+      - '\bđảm\s+bảo\s+(khỏi|hết|hiệu\s+quả|trắng|sạch)'
+      - '\bbảo\s+đảm\s+(khỏi|hết|hiệu\s+quả)'
+      - '\bchắc\s+chắn\s+(khỏi|hết|hiệu\s+quả|trắng)'
+      - '\bbao\s+khỏi\b'
+    phrases:
+      - "cam kết khỏi"
+      - "cam kết hiệu quả"
+      - "đảm bảo hết"
+      - "bao khỏi"
+    reason_vi: "Không được cam kết tuyệt đối kết quả hoặc hiệu quả chắc chắn trên TikTok Shop."
+    replacement_vi: "mình dùng thử thấy khá ổn tùy cơ địa mỗi người"
+
+  - id: abs_percent_and_permanence
+    category: absolute_claim
+    severity: hard
+    patterns:
+      - '\b100\s*%'
+      - '\b100\s+phần\s+trăm\b'
+      - '\bhiệu\s+quả\s+tức\s+thì\b'
+      - '\bhiệu\s+quả\s+ngay\s+lập\s+tức\b'
+      - '\bvĩnh\s+viễn\b'
+      - '\bkhông\s+bao\s+giờ\s+tái\s+phát\b'
+      - '\btrắng\s+bật\s+tông\s+(?:sau\s+\d+\s*(?:ngày|giờ|tuần|lần)|ngay)\b'
+      - '\bhết\s+hẳn\s+ngay\b'
+      - '\bphù\s+hợp\s+tuyệt\s+đối\b'
+      - '\btuyệt\s+đối\s+an\s+toàn\b'
+    phrases:
+      - "100%"
+      - "hiệu quả tức thì"
+      - "vĩnh viễn"
+      - "trắng bật tông sau"
+      - "không bao giờ tái phát"
+    reason_vi: "Tránh khẳng định tuyệt đối (100%, vĩnh viễn, hiệu quả tức thì) gây vi phạm quảng cáo quá mức."
+    replacement_vi: "cảm nhận dịu nhẹ khi dùng đều đặn"
+
+  - id: medical_cure_claims
+    category: medical_claim
+    severity: hard
+    patterns:
+      - '\btrị\s+dứt\s+điểm\b'
+      - '\bđiều\s+trị\s+dứt\s+điểm\b'
+      - '\bchữa\s+khỏi\s+bệnh\b'
+      - '\bchữa\s+khỏi\b'
+      - '\bchữa\s+bệnh\b'
+      - '\bđặc\s+trị\b'
+      - '\bthay\s+thế\s+thuốc\s+chữa\s+bệnh\b'
+      - '\bngăn\s+ngừa\s+ung\s+thư\b'
+      - '\btái\s+tạo\s+tế\s+bào\s+gốc\b'
+      - '\bdiệt\s+sạch\s+vi\s+khuẩn\b'
+      - '\bkhỏi\s+hẳn\b'
+      - '\bchữa\s+lành\s+hoàn\s+toàn\b'
+    phrases:
+      - "trị dứt điểm"
+      - "chữa khỏi bệnh"
+      - "đặc trị"
+      - "thay thế thuốc chữa bệnh"
+    reason_vi: "Sản phẩm mỹ phẩm/gia dụng không được tuyên bố công dụng y tế hoặc chữa bệnh."
+    replacement_vi: "hỗ trợ chăm sóc và làm dịu bề mặt da"
+
+  - id: off_platform_redirects
+    category: off_platform_redirect
+    severity: hard
+    patterns:
+      - '\binbox\s+(?:qua\s+)?zalo\b'
+      - '\b(?:qua|nhắn|liên\s+hệ)\s+zalo\b'
+      - '\bzalo\s*[:\d]'
+      - '\bzalo\b'
+      - '\bchuyển\s+khoản\s+ngoài\b'
+      - '\bgiao\s+dịch\s+ngoài\b'
+      - '\blink\s+ngoài\b'
+      - '\b(?:mua|đặt)\s+ngoài\b'
+      - '\binbox\s+riêng\s+để\s+mua\b'
+      - '\bnhắn\s+tin\s+riêng\s+chốt\s+đơn\b'
+      - '\bfacebook\s+cá\s+nhân\b'
+      - '\btelegram\b'
+      - '\bsố\s+điện\s+thoại\b'
+      - '\bsđt\s*[:\d]'
+    phrases:
+      - "qua Zalo"
+      - "inbox Zalo"
+      - "chuyển khoản ngoài"
+      - "link ngoài"
+    reason_vi: "TikTok Shop cấm điều hướng khách hàng giao dịch hoặc liên hệ ngoài nền tảng."
+    replacement_vi: "xem chi tiết ở giỏ hàng góc trái bên dưới"
+
+  - id: fake_urgency_scarcity
+    category: fake_scarcity
+    severity: warning
+    patterns:
+      - '\bchỉ\s+còn\s+\d+\s*(?:suất|chai|hộp|chiếc|sản\s+phẩm|bộ)\b'
+      - '\bhết\s+hàng\s+ngay\s+trong\s+\d+\s*(?:phút|giờ|giây)\b'
+      - '\bduy\s+nhất\s+hôm\s+nay\b'
+      - '\bcơ\s+hội\s+cuối\s+cùng\b'
+      - '\bkhông\s+mua\s+là\s+hết\b'
+      - '\bxả\s+kho\s+sập\s+sàn\b'
+      - '\bgiá\s+sập\s+sàn(?:\s+hôm\s+nay)?\b'
+      - '\bbán\s+lỗ\b'
+      - '\bsố\s+lượng\s+cực\s+kỳ\s+có\s+hạn\b'
+    phrases:
+      - "duy nhất hôm nay"
+      - "cơ hội cuối cùng"
+      - "chỉ còn 2 suất"
+      - "không mua là hết"
+    reason_vi: "Không tự tạo khan hiếm giả hoặc thúc ép mua gấp chưa kiểm chứng trên giỏ hàng."
+    replacement_vi: "mọi người có thể kiểm tra tình trạng còn hàng trong giỏ"
+
+  - id: competitor_defamation
+    category: competitor_defamation
+    severity: hard
+    patterns:
+      - '\bmua\s+chỗ\s+khác\s+(?:là\s+|toàn\s+|dễ\s+gặp\s+)?(?:hàng\s+giả|hàng\s+nhái|hàng\s+kém)\b'
+      - '\bshop\s+khác\s+(?:là\s+|toàn\s+|bán\s+)?(?:hàng\s+giả|lừa\s+đảo|kém\s+chất\s+lượng)\b'
+      - '\bchỗ\s+khác\s+toàn\s+hàng\s+(?:giả|nhái)\b'
+      - '\bđối\s+thủ\s+(?:bán\s+|toàn\s+)?(?:hàng\s+giả|hàng\s+nhái|kém\s+chất\s+lượng)\b'
+      - '\bhàng\s+trôi\s+nổi\s+ngoài\s+kia\b'
+    phrases:
+      - "mua chỗ khác hàng giả"
+      - "shop khác lừa đảo"
+      - "chỗ khác toàn hàng nhái"
+    reason_vi: "Không được bôi nhọ đối thủ hoặc cáo buộc nơi bán khác là hàng giả."
+    replacement_vi: "mọi người nên đối chiếu kỹ nhãn sản phẩm và gian hàng chính thức"
