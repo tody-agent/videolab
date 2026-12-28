@@ -352,7 +352,7 @@ export function Step1Input({
             <span>Dừng xem lại ở Bước 3 (Storyboard)</span>
           </label>
           <span className="mono" style={{ fontSize: 11.5 }}>
-            nano3 · omni-1.2 / veo-lite · edge-tts
+            nano3 · omni-1.2 / veo-lite · native audio
           </span>
         </div>
       </form>

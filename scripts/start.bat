@@ -1,12 +1,15 @@
 @echo off
 setlocal
 set "ROOT_DIR=%~dp0.."
-if not defined PORT set "PORT=8420"
+set "BIN=%ROOT_DIR%\target\release\videolab-studio.exe"
 
-if not exist "%ROOT_DIR%\.venv\Scripts\uvicorn.exe" (
-  echo Chua tim thay .venv\Scripts\uvicorn.exe. Hay cai dat moi truong Python truoc.
-  exit /b 1
+if not exist "%BIN%" (
+  echo Chua tim thay videolab-studio.exe. Dang build frontend va Rust release...
+  pushd "%ROOT_DIR%"
+  call pnpm --dir frontend install
+  call pnpm --dir frontend build
+  call cargo build --release
+  popd
 )
 
-echo ==> VideoLab Studio dang khoi dong tai http://127.0.0.1:%PORT%
-"%ROOT_DIR%\.venv\Scripts\uvicorn.exe" backend.app:app --app-dir "%ROOT_DIR%" --host 127.0.0.1 --port %PORT%
+"%BIN%" %*

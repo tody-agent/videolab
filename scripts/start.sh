@@ -2,12 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PORT="${PORT:-8420}"
+BIN="$ROOT_DIR/target/release/videolab-studio"
 
-if [ ! -x "$ROOT_DIR/.venv/bin/uvicorn" ]; then
-  echo "Chưa tìm thấy .venv/bin/uvicorn. Hãy chạy ./scripts/setup.sh trước." >&2
-  exit 1
+if [ ! -x "$BIN" ]; then
+  echo "Chưa tìm thấy binary native ($BIN). Đang chạy ./scripts/setup.sh..."
+  "$ROOT_DIR/scripts/setup.sh"
 fi
 
-echo "==> VideoLab Studio đang khởi động tại http://127.0.0.1:${PORT}"
-exec "$ROOT_DIR/.venv/bin/uvicorn" backend.app:app --app-dir "$ROOT_DIR" --host 127.0.0.1 --port "$PORT"
+exec "$BIN" "$@"

@@ -7,12 +7,14 @@ import {
   getPreflight,
   getRun,
   getSettings,
+  isNativeDesktop,
   listCharacters,
   listFormulas,
   listQaRules,
   listRecentRuns,
   regenerateShot,
   resumeRun,
+  saveExportedFileNative,
   subscribeRunEvents,
 } from './api/client';
 import { CharactersView } from './components/CharactersView';
@@ -180,7 +182,7 @@ export default function App() {
   const refreshPreflight = useCallback(async () => {
     setRefreshingPreflight(true);
     try {
-      const pf = await getPreflight();
+      const pf = await getPreflight(undefined, true);
       setPreflight(pf);
       if (pf.settings) setSettings(pf.settings);
     } catch {
@@ -190,19 +192,26 @@ export default function App() {
     }
   }, []);
 
-  // Initial bootstrap load
+  // Two-phase bootstrap load: critical Step-1 inputs first, secondary lists after first paint
   useEffect(() => {
     void Promise.allSettled([
       refreshCharacters(),
-      refreshFormulas(),
-      refreshRules(),
-      refreshRecentRuns(),
       getSettings().then(setSettings).catch(() => undefined),
-      getPreflight().then((pf) => {
+      getPreflight(undefined, false).then((pf) => {
         setPreflight(pf);
         if (pf.settings) setSettings(pf.settings);
       }).catch(() => undefined),
     ]);
+    const deferredTimer = window.setTimeout(() => {
+      void Promise.allSettled([
+        refreshFormulas(),
+        refreshRules(),
+        refreshRecentRuns(),
+      ]);
+    }, 16);
+    return () => {
+      window.clearTimeout(deferredTimer);
+    };
   }, [refreshCharacters, refreshFormulas, refreshRules, refreshRecentRuns]);
 
   const fetchRunDetail = useCallback(async (runId: string, autoAdvance = false) => {
@@ -431,15 +440,19 @@ export default function App() {
       const res = await exportRun(targetId, allowWarning);
       if (selectedRunIdRef.current !== targetId) return;
       setExportResult(res);
-      // Trigger direct attachment download with warning confirmation flag when required
-      const downloadUrl = buildDownloadUrl(res.download_url, res.warning_confirmed, true);
-      const a = document.createElement('a');
-      a.href = downloadUrl;
-      a.download = res.filename;
-      a.rel = 'noopener';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      if (isNativeDesktop()) {
+        await saveExportedFileNative(targetId, 'mp4', res.filename, res.warning_confirmed);
+      } else {
+        // Trigger direct attachment download with warning confirmation flag when required
+        const downloadUrl = buildDownloadUrl(res.download_url, res.warning_confirmed, true);
+        const a = document.createElement('a');
+        a.href = downloadUrl;
+        a.download = res.filename;
+        a.rel = 'noopener';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
 
       void fetchRunDetail(targetId, false);
       void refreshFormulas();

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.0)"
         required: false
-        default: "v0.1.0"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -30,7 +30,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.tag }}" ]]; then
             TAG="${{ github.event.inputs.tag }}"
           else
-            VER=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+            VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
             TAG="v${VER}"
           fi
           VERSION="${TAG#v}"
@@ -39,12 +39,9 @@ jobs:
 
   macos-universal:
     needs: meta
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install genisoimage for macOS Universal DMG
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq genisoimage
 
       - uses: pnpm/action-setup@v4
         with:
@@ -54,25 +51,29 @@ jobs:
         with:
           node-version: "22"
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: swatinem/rust-cache@v2
+
       - name: Build frontend SPA
         run: |
           pnpm --dir frontend install --frozen-lockfile
           pnpm --dir frontend build
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Pillow for icon generation
-        run: python -m pip install --quiet pillow
-
-      - name: Build macOS Universal .dmg, .app.zip, and Portable .zip
+      - name: Build Tauri v2 macOS Universal (.app & .dmg)
         env:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          python packaging/generate_icons.py
-          python packaging/build_macos_universal.py --out-dir dist --version "${VERSION}"
-          python packaging/build_portable.py --out-dir dist --version "${VERSION}"
+          npx --yes @tauri-apps/cli@^2 build --target universal-apple-darwin --config '{"build":{"beforeBuildCommand":""}}'
+          VIDEOLAB_DATA_DIR="$(mktemp -d)" ./target/universal-apple-darwin/release/videolab-studio --check
+          mkdir -p dist
+          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg \
+            "dist/VideoLab-Studio-v${VERSION}-macOS-Universal.dmg"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "target/universal-apple-darwin/release/bundle/macos/VideoLab Studio.app" \
+            "dist/VideoLab-Studio-v${VERSION}-macOS-Universal-App.zip"
           ls -lh dist/
 
       - uses: actions/upload-artifact@v4
@@ -81,60 +82,9 @@ jobs:
           path: |
             dist/VideoLab-Studio-v*-macOS-Universal.dmg
             dist/VideoLab-Studio-v*-macOS-Universal-App.zip
-            dist/VideoLab-Studio-v*-macOS-portable.zip
-
-      - name: Publish macOS installers to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.meta.outputs.tag }}
-          VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          cat > /tmp/release_notes.md << 'EOF'
-          ## VideoLab Studio — TikTok Affiliate Video Studio
-
-          Bản cài đặt dùng thử chính thức cho **macOS (Universal: Apple Silicon M1–M4 & Intel)** và **Windows 10/11**.
-
-          ### Chọn file tải về
-          | Nền tảng | File cài đặt | Cách dùng |
-          |---|---|---|
-          | 🍎 **macOS Universal (M1–M4 & Intel) — Khuyên dùng** | `VideoLab-Studio-v${VERSION}-macOS-Universal.dmg` | Mở `.dmg`, kéo **VideoLab Studio.app** vào `Applications` |
-          | 🍎 **macOS Universal App (ZIP)** | `VideoLab-Studio-v${VERSION}-macOS-Universal-App.zip` | Giải nén để lấy thẳng **VideoLab Studio.app** |
-          | 🍎 **macOS Portable (.command)** | `VideoLab-Studio-v${VERSION}-macOS-portable.zip` | Giải nén → mở `Install & Start VideoLab.command` |
-          | 🪟 **Windows 10/11 (64-bit)** | `VideoLab-Studio-v${VERSION}-Windows-x64-Setup.exe` | Trình cài đặt 1-click, tự tạo shortcut Desktop & Start Menu |
-          | 🪟 **Windows Portable** | `VideoLab-Studio-v${VERSION}-Windows-x64-portable.zip` | Giải nén & chạy `VideoLabStudio.exe` |
-
-          ### Lưu ý mở lần đầu trên macOS (app mã nguồn mở chưa ký Apple Developer)
-          Nếu macOS cảnh báo chưa xác minh nhà phát triển, mở **Terminal** và chạy:
-          ```bash
-          xattr -dr com.apple.quarantine "/Applications/VideoLab Studio.app"
-          ```
-          *(Hoặc chuột phải vào **VideoLab Studio.app** → chọn **Open** → bấm **Open**).*
-          Lần mở đầu tiên ứng dụng sẽ tự cài đặt Python 3.12 (đúng kiến trúc Apple Silicon/Intel của máy) và thư viện vào `~/Library/Application Support/VideoLab Studio` (không cần cài Node.js). Từ lần thứ 2 trở đi ứng dụng mở trực tiếp trong ~1 giây.
-
-          ### Dùng thử ngay không tốn credit
-          - Mở ứng dụng → chọn chế độ **Demo nhanh** ở Bước 1 → dán 1 link TikTok bất kỳ → bấm **Tạo video ngay**.
-          - Để tạo video AI thật bằng Google Flow + Antigravity CLI, cài thêm `brew install ffmpeg`, `uv tool install 'gflow-cli[tts,chain]'`, chạy `gflow auth login --browser chrome`, và kiểm tra trạng thái trong tab **Kết nối & Tín dụng**.
-          EOF
-          sed -i "s/\${VERSION}/${VERSION}/g" /tmp/release_notes.md
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              dist/VideoLab-Studio-v*-macOS-Universal.dmg \
-              dist/VideoLab-Studio-v*-macOS-Universal-App.zip \
-              dist/VideoLab-Studio-v*-macOS-portable.zip \
-              --clobber
-            gh release edit "$TAG" --title "VideoLab Studio ${TAG}" --notes-file /tmp/release_notes.md
-          else
-            gh release create "$TAG" \
-              dist/VideoLab-Studio-v*-macOS-Universal.dmg \
-              dist/VideoLab-Studio-v*-macOS-Universal-App.zip \
-              dist/VideoLab-Studio-v*-macOS-portable.zip \
-              --title "VideoLab Studio ${TAG}" \
-              --notes-file /tmp/release_notes.md
-          fi
 
   windows-installer:
-    needs: [meta, macos-universal]
+    needs: meta
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -147,54 +97,31 @@ jobs:
         with:
           node-version: "22"
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+
       - name: Build frontend SPA
         run: |
           pnpm --dir frontend install --frozen-lockfile
           pnpm --dir frontend build
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install backend and PyInstaller
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install . pyinstaller
-
-      - name: Generate app icons
-        run: python packaging/generate_icons.py
-
-      - name: Build VideoLabStudio.exe
-        run: pyinstaller --clean --noconfirm packaging/videolab.spec
-
-      - name: Smoke-test frozen Windows executable
-        shell: pwsh
-        run: |
-          $env:VIDEOLAB_DATA_DIR = Join-Path $env:TEMP "videolab-smoke-win"
-          & ".\dist\VideoLabStudio\VideoLabStudio.exe" --check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Package Windows Portable ZIP and Setup EXE
+      - name: Build Tauri v2 Windows NSIS Setup & Portable ZIP
         shell: pwsh
         env:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          Compress-Archive -Path ".\dist\VideoLabStudio\*" `
+          npx --yes @tauri-apps/cli@^2 build --bundles nsis --config '{"build":{"beforeBuildCommand":""}}'
+          $env:VIDEOLAB_DATA_DIR = Join-Path $env:TEMP "videolab-smoke-win"
+          & ".\target\release\videolab-studio.exe" --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $nsisExe = Get-ChildItem "target\release\bundle\nsis\*-setup.exe" | Select-Object -First 1
+          Copy-Item $nsisExe.FullName "dist\VideoLab-Studio-v${env:VERSION}-Windows-x64-Setup.exe" -Force
+          Compress-Archive -Path ".\target\release\videolab-studio.exe" `
             -DestinationPath ".\dist\VideoLab-Studio-v${env:VERSION}-Windows-x64-portable.zip" `
             -Force
-
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            $candidate = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-            if (Test-Path $candidate) {
-              $iscc = Get-Command $candidate
-            } else {
-              choco install innosetup -y --no-progress
-              $iscc = Get-Command "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-            }
-          }
-          & $iscc.Source "/DAppVersion=${env:VERSION}" "packaging\windows_installer.iss"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem dist\VideoLab-Studio-v*
 
       - uses: actions/upload-artifact@v4
@@ -204,13 +131,56 @@ jobs:
             dist/VideoLab-Studio-v*-Windows-x64-Setup.exe
             dist/VideoLab-Studio-v*-Windows-x64-portable.zip
 
-      - name: Upload Windows installers to GitHub Release
-        shell: pwsh
+  publish-release:
+    needs: [meta, macos-universal, windows-installer]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish macOS & Windows native installers to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          gh release upload $env:TAG `
-            dist\VideoLab-Studio-v*-Windows-x64-Setup.exe `
-            dist\VideoLab-Studio-v*-Windows-x64-portable.zip `
-            --clobber
+          ls -lh release-assets/
+          cat > /tmp/release_notes.md << 'EOF'
+          ## VideoLab Studio — Native Desktop App (Tauri v2 + Rust)
+
+          Bản cài đặt **Native 100% (Tauri v2 + Rust)** cho **macOS Universal (Apple Silicon M1–M4 & Intel)** và **Windows 10/11**:
+          - **Khởi động tức thì (< 0.3s)** bằng cửa sổ OS WebView gốc (`WKWebView` / `WebView2`) — **không cần mở Google Chrome, không cần Python/.venv**.
+          - **Video tự có sẵn âm thanh gốc** từ `omni-1.2` / `veo-lite` — **không cần cài đặt `edge-tts`**, ghép video 1-pass tốc độ cao qua phần cứng GPU.
+
+          ### Chọn file tải về
+          | Nền tảng | File cài đặt | Cách dùng |
+          |---|---|---|
+          | 🍎 **macOS Universal (M1–M4 & Intel) — Khuyên dùng** | `VideoLab-Studio-v${VERSION}-macOS-Universal.dmg` | Mở `.dmg`, kéo **VideoLab Studio.app** vào `Applications` |
+          | 🍎 **macOS Universal App (ZIP)** | `VideoLab-Studio-v${VERSION}-macOS-Universal-App.zip` | Giải nén để lấy thẳng **VideoLab Studio.app** |
+          | 🪟 **Windows 10/11 (64-bit)** | `VideoLab-Studio-v${VERSION}-Windows-x64-Setup.exe` | Trình cài đặt 1-click chuẩn NSIS |
+          | 🪟 **Windows Portable** | `VideoLab-Studio-v${VERSION}-Windows-x64-portable.zip` | Giải nén & mở trực tiếp `videolab-studio.exe` |
+
+          ### Lưu ý mở lần đầu trên macOS (ứng dụng mã nguồn mở chưa ký Apple Developer)
+          Nếu macOS cảnh báo chưa xác minh nhà phát triển, mở **Terminal** và chạy:
+          ```bash
+          xattr -dr com.apple.quarantine "/Applications/VideoLab Studio.app"
+          ```
+          *(Hoặc chuột phải vào **VideoLab Studio.app** → chọn **Open** → bấm **Open**).*
+
+          ### Dùng thử ngay không tốn credit
+          - Mở ứng dụng → chọn chế độ **Demo nhanh** ở Bước 1 → dán 1 link TikTok bất kỳ → bấm **Tạo video ngay**.
+          - Để tạo video AI thật bằng Google Flow + Antigravity CLI, cài `ffmpeg`, `yt-dlp`, `gflow-cli` (`gflow auth login --browser chrome`) và `agy CLI`, sau đó kiểm tra trạng thái trong tab **Kết nối & Tín dụng**.
+          EOF
+          sed -i "s/\${VERSION}/${VERSION}/g" /tmp/release_notes.md
+
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/VideoLab-Studio-v* -R "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" --title "VideoLab Studio ${TAG}" --notes-file /tmp/release_notes.md
+          else
+            gh release create "$TAG" release-assets/VideoLab-Studio-v* \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "VideoLab Studio ${TAG}" \
+              --notes-file /tmp/release_notes.md
+          fi

@@ -1,1 +1,0 @@
-"""VideoLab Studio backend package."""

@@ -14,6 +14,62 @@ import type {
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
+interface VideoLabWindowGlobals {
+  __VIDEOLAB_API_BASE__?: string;
+  __TAURI__?: {
+    core?: {
+      invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    };
+  };
+}
+
+export function resolveApiUrl(url: string): string {
+  if (!url) return url;
+  if (/^https?:\/\//i.test(url) || url.startsWith('blob:') || url.startsWith('data:')) {
+    return url;
+  }
+  const base =
+    typeof window !== 'undefined'
+      ? (window as unknown as VideoLabWindowGlobals).__VIDEOLAB_API_BASE__
+      : undefined;
+  if (!base) return url;
+  const trimmed = base.replace(/\/+$/, '');
+  return url.startsWith('/') ? `${trimmed}${url}` : `${trimmed}/${url}`;
+}
+
+export function normalizeVoicePreset(voiceId?: string | null): string {
+  const v = (voiceId ?? '').trim();
+  if (!v || v === 'vi-VN-HoaiMyNeural') return 'vi_female_natural';
+  if (v === 'vi-VN-NamMinhNeural') return 'vi_male_natural';
+  return v;
+}
+
+export function isNativeDesktop(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as VideoLabWindowGlobals).__TAURI__?.core?.invoke)
+  );
+}
+
+export async function saveExportedFileNative(
+  runId: string,
+  kind: 'mp4' | 'zip',
+  defaultFilename: string,
+  allowWarning = false,
+): Promise<string | null> {
+  const invoke =
+    typeof window !== 'undefined'
+      ? (window as unknown as VideoLabWindowGlobals).__TAURI__?.core?.invoke
+      : undefined;
+  if (!invoke) return null;
+  return invoke<string | null>('save_exported_file', {
+    runId,
+    kind,
+    defaultFilename,
+    allowWarning,
+  });
+}
+
 async function extractErrorMessage(res: Response): Promise<string> {
   try {
     const data = (await res.json()) as { detail?: unknown };
@@ -31,16 +87,19 @@ async function extractErrorMessage(res: Response): Promise<string> {
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(resolveApiUrl(url), init);
   if (!res.ok) {
     throw new Error(await extractErrorMessage(res));
   }
   return (await res.json()) as T;
 }
 
-export function getPreflight(profile?: string): Promise<PreflightResult> {
-  const query = profile ? `?profile=${encodeURIComponent(profile)}` : '';
-  return requestJson<PreflightResult>(`/api/preflight${query}`);
+export function getPreflight(profile?: string, refresh = false): Promise<PreflightResult> {
+  const sp = new URLSearchParams();
+  if (profile) sp.set('profile', profile);
+  if (refresh) sp.set('refresh', 'true');
+  const qs = sp.toString();
+  return requestJson<PreflightResult>(`/api/preflight${qs ? `?${qs}` : ''}`);
 }
 
 export function getSettings(): Promise<AppSettings> {
@@ -244,7 +303,7 @@ export function subscribeRunEvents(
   };
 
   if (typeof EventSource !== 'undefined') {
-    es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
+    es = new EventSource(resolveApiUrl(`/api/runs/${encodeURIComponent(runId)}/events`));
     const handleMessage = (ev: MessageEvent) => {
       if (closed) return;
       try {
@@ -282,15 +341,17 @@ export function subscribeRunEvents(
 }
 
 export function withCacheBust(url: string, version?: string | null): string {
-  if (!version) return url;
-  const sep = url.includes('?') ? '&' : '?';
-  return `${url}${sep}v=${encodeURIComponent(version)}`;
+  const resolved = resolveApiUrl(url);
+  if (!version) return resolved;
+  const sep = resolved.includes('?') ? '&' : '?';
+  return `${resolved}${sep}v=${encodeURIComponent(version)}`;
 }
 
 export function buildDownloadUrl(baseUrl: string, allowWarning = false, asAttachment = true): string {
+  const resolved = resolveApiUrl(baseUrl);
   const sp = new URLSearchParams();
   if (asAttachment) sp.set('download', '1');
   if (allowWarning) sp.set('allow_warning', 'true');
   const qs = sp.toString();
-  return qs ? `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}${qs}` : baseUrl;
+  return qs ? `${resolved}${resolved.includes('?') ? '&' : '?'}${qs}` : resolved;
 }

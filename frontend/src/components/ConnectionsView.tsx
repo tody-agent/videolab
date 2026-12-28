@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { updateSettings } from '../api/client';
+import { normalizeVoicePreset, updateSettings } from '../api/client';
 import type { AppSettings, PreflightResult, RunMode, VideoModel } from '../types';
 import { CheckCircleIcon, RefreshIcon } from './Icons';
 
@@ -28,7 +28,8 @@ export function ConnectionsView({
 }: ConnectionsViewProps) {
   const [profileName, setProfileName] = useState(settings?.default_profile ?? 'default');
   const [videoModel, setVideoModel] = useState<VideoModel>(settings?.default_video_model ?? 'omni-1.2');
-  const [voiceId, setVoiceId] = useState(settings?.default_voice_id ?? 'vi-VN-HoaiMyNeural');
+  const [voiceId, setVoiceId] = useState(normalizeVoicePreset(settings?.default_voice_id));
+  const [burnSubtitles, setBurnSubtitles] = useState<boolean>(settings?.burn_subtitles ?? true);
   const [agyModel, setAgyModel] = useState(settings?.agy_model ?? '');
   const [runMode, setRunMode] = useState<RunMode>(settings?.default_run_mode ?? 'auto');
   const [useCookies, setUseCookies] = useState(Boolean(settings?.use_chrome_cookies));
@@ -40,7 +41,8 @@ export function ConnectionsView({
     if (!settings) return;
     setProfileName(settings.default_profile);
     setVideoModel(settings.default_video_model);
-    setVoiceId(settings.default_voice_id);
+    setVoiceId(normalizeVoicePreset(settings.default_voice_id));
+    setBurnSubtitles(settings.burn_subtitles ?? true);
     setAgyModel(settings.agy_model);
     setRunMode(settings.default_run_mode);
     setUseCookies(settings.use_chrome_cookies);
@@ -66,7 +68,7 @@ export function ConnectionsView({
     {
       name: 'ffmpeg',
       ok: Boolean(preflight?.ffmpeg?.installed),
-      detail: preflight?.ffmpeg?.installed ? 'Sẵn sàng ghép H.264/AAC' : 'Thiếu trên PATH',
+      detail: preflight?.ffmpeg?.installed ? 'Sẵn sàng ghép H.264/AAC (1-pass)' : 'Thiếu trên PATH',
       hint: 'brew install ffmpeg / apt install ffmpeg',
     },
     {
@@ -79,19 +81,19 @@ export function ConnectionsView({
       name: 'yt-dlp',
       ok: Boolean(preflight?.yt_dlp?.installed),
       detail: preflight?.yt_dlp?.installed ? (preflight.yt_dlp.path || 'Sẵn sàng') : 'Chưa cài đặt',
-      hint: 'pip install yt-dlp',
+      hint: 'brew install yt-dlp / winget install yt-dlp.yt-dlp',
     },
     {
-      name: 'edge-tts',
-      ok: Boolean(preflight?.edge_tts?.installed),
-      detail: preflight?.edge_tts?.installed ? 'Sẵn sàng giọng đọc VN' : 'Chưa cài đặt',
-      hint: 'pip install edge-tts',
+      name: 'native-audio',
+      ok: preflight?.native_audio?.enabled ?? true,
+      detail: 'Tạo sẵn âm thanh gốc từ omni-1.2 / veo-lite',
+      hint: 'Không cần cài đặt Python hay edge-tts',
     },
     {
       name: 'rea-video',
       ok: Boolean(preflight?.rea_video?.installed),
       detail: preflight?.rea_video?.installed ? 'Đã cài (tách cảnh nâng cao)' : 'Tùy chọn · đang dùng ffmpeg scdet',
-      hint: 'Không bắt buộc trong v1',
+      hint: 'Không bắt buộc',
       optional: true,
     },
   ];
@@ -112,6 +114,7 @@ export function ConnectionsView({
         default_profile: cleanProfile,
         default_video_model: videoModel,
         default_voice_id: voiceId,
+        burn_subtitles: burnSubtitles,
         agy_model: agyModel.trim(),
         default_run_mode: runMode,
         use_chrome_cookies: useCookies,
@@ -181,21 +184,22 @@ export function ConnectionsView({
             value={videoModel}
             onChange={(e) => setVideoModel(e.target.value as VideoModel)}
           >
-            <option value="omni-1.2">omni-1.2 (Linh hoạt 3–15s)</option>
-            <option value="veo-lite">veo-lite (Nhanh · 8s tiết kiệm)</option>
+            <option value="omni-1.2">omni-1.2 (Linh hoạt 3–15s · có âm thanh gốc)</option>
+            <option value="veo-lite">veo-lite (Nhanh · 8s có âm thanh gốc)</option>
           </select>
         </div>
 
         <div>
-          <label htmlFor="cfg-voice" className="field-label">Giọng đọc tiếng Việt</label>
+          <label htmlFor="cfg-voice" className="field-label">Âm thanh &amp; giọng gốc trong video</label>
           <select
             id="cfg-voice"
             className="select"
             value={voiceId}
             onChange={(e) => setVoiceId(e.target.value)}
           >
-            <option value="vi-VN-HoaiMyNeural">vi-VN-HoaiMyNeural (Nữ)</option>
-            <option value="vi-VN-NamMinhNeural">vi-VN-NamMinhNeural (Nam)</option>
+            <option value="vi_female_natural">Giọng nữ tự nhiên + âm thanh gốc (VN)</option>
+            <option value="vi_male_natural">Giọng nam rõ chữ + âm thanh gốc (VN)</option>
+            <option value="asmr_no_voice">Chỉ âm thanh ASMR sản phẩm (Không thoại)</option>
           </select>
         </div>
 
@@ -223,6 +227,15 @@ export function ConnectionsView({
             <option value="demo">Demo nhanh (không tốn credit)</option>
           </select>
         </div>
+
+        <label className="checkbox-row" style={{ fontSize: 12.5 }}>
+          <input
+            type="checkbox"
+            checked={burnSubtitles}
+            onChange={(e) => setBurnSubtitles(e.target.checked)}
+          />
+          <span>Đóng phụ đề tiếng Việt (.ass) lên video</span>
+        </label>
 
         <label className="checkbox-row" style={{ fontSize: 12.5 }}>
           <input
