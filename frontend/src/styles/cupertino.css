@@ -549,11 +549,9 @@ button:not(:disabled):active {
 @supports not (position-area: block-end) {
   [popover].recent-popover {
     position: fixed;
+    inset: auto;
     top: calc(var(--topbar-h) + 6px);
     right: 16px;
-    left: auto;
-    bottom: auto;
-    inset: auto;
   }
 }
 
@@ -1148,6 +1146,7 @@ button:not(:disabled):active {
   justify-content: space-between;
   gap: 12px;
   min-height: 0;
+  overflow-y: auto;
 }
 
 .lessons-grid {
@@ -1578,6 +1577,7 @@ dialog.shot-dialog::backdrop {
   flex-direction: column;
   gap: 12px;
   min-height: 0;
+  overflow-y: auto;
 }
 
 .char-grid {

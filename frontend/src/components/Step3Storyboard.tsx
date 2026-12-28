@@ -1,3 +1,4 @@
+import { withCacheBust } from '../api/client';
 import type { RunDetail, ShotSpec } from '../types';
 import { AlertIcon, ArrowRightIcon, CheckCircleIcon, EditIcon } from './Icons';
 
@@ -144,7 +145,7 @@ export function Step3Storyboard({
               >
                 <div className="shot-frame">
                   {shot.frame_url ? (
-                    <img src={shot.frame_url} alt={`Khung hình Cảnh ${humanIndex}`} />
+                    <img src={withCacheBust(shot.frame_url, run.updated_at)} alt={`Khung hình Cảnh ${humanIndex}`} />
                   ) : (
                     <span style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>Đang dựng frame...</span>
                   )}

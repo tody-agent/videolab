@@ -16,12 +16,21 @@ export function ShotEditorDialog({
   onRegenerate,
 }: ShotEditorDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const currentShotKeyRef = useRef<string | null>(null);
   const titleId = useId();
   const [scriptVi, setScriptVi] = useState('');
   const [backgroundVi, setBackgroundVi] = useState('');
   const [imagePromptEn, setImagePromptEn] = useState('');
   const [durationSec, setDurationSec] = useState('4.5');
   const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  const shotKey = shot ? `${shot.run_id}:${shot.id ?? shot.shot_index}` : null;
+  currentShotKeyRef.current = shotKey;
 
   useEffect(() => {
     if (shot) {
@@ -53,7 +62,7 @@ export function ShotEditorDialog({
 
     const handleClose = () => {
       dialog.returnValue = '';
-      onClose();
+      onCloseRef.current();
     };
     dialog.addEventListener('close', handleClose);
 
@@ -91,7 +100,7 @@ export function ShotEditorDialog({
       dialog.removeEventListener('close', handleClose);
       cleanupFallback?.();
     };
-  }, [onClose]);
+  }, []);
 
   const handleSubmit = async (ev: React.FormEvent) => {
     ev.preventDefault();
@@ -104,6 +113,7 @@ export function ShotEditorDialog({
       return;
     }
 
+    const submittedKey = `${shot.run_id}:${shot.id ?? shot.shot_index}`;
     try {
       await onRegenerate(shot.shot_index, {
         script_vi: scriptVi.trim(),
@@ -111,9 +121,13 @@ export function ShotEditorDialog({
         image_prompt_en: imagePromptEn.trim(),
         duration_sec: parsedDuration,
       });
-      dialogRef.current?.close();
+      if (currentShotKeyRef.current === submittedKey && dialogRef.current?.open) {
+        dialogRef.current.close();
+      }
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Không thể tạo lại cảnh.');
+      if (currentShotKeyRef.current === submittedKey) {
+        setLocalError(err instanceof Error ? err.message : 'Không thể tạo lại cảnh.');
+      }
     }
   };
 

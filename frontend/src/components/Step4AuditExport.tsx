@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { buildDownloadUrl } from '../api/client';
+import { buildDownloadUrl, withCacheBust } from '../api/client';
 import type { ExportResponse, RunDetail } from '../types';
 import {
   AlertIcon,
@@ -62,9 +62,11 @@ export function Step4AuditExport({
     },
     {
       title: 'Chữ nhãn gốc',
-      desc: avgLabelScore !== null
-        ? `Độ rõ chữ nhãn trung bình ${avgLabelScore}% trên các cảnh hiển thị nhãn.`
-        : 'Không phát hiện lỗi sai chính tả nhãn sản phẩm.',
+      desc: !qa2
+        ? 'Đang kiểm tra độ rõ chữ trên nhãn sản phẩm.'
+        : avgLabelScore !== null
+          ? `Độ rõ chữ nhãn trung bình ${avgLabelScore}% trên các cảnh hiển thị nhãn.`
+          : 'Không phát hiện lỗi sai chính tả nhãn sản phẩm.',
       state: !qa2
         ? 'pending'
         : avgLabelScore !== null && avgLabelScore < 85
@@ -93,14 +95,19 @@ export function Step4AuditExport({
     },
   ];
 
-  const inlineVideoUrl = run.output_mp4_url || `/api/runs/${run.id}/media/output/final.mp4`;
+  const baseVideoUrl = run.output_mp4_url || `/api/runs/${encodeURIComponent(run.id)}/media/output/final.mp4`;
+  const inlineVideoUrl = withCacheBust(baseVideoUrl, run.updated_at);
   const effectiveAllowWarning = Boolean(warningConfirmed || exportResult?.warning_confirmed);
-  const zipHref = !hardBlocked && run.bundle_zip_url
+  const canDownloadZip = !hardBlocked && (isCompleted || (softWarning && effectiveAllowWarning)) && Boolean(run.bundle_zip_url);
+  const zipHref = canDownloadZip && run.bundle_zip_url
     ? (effectiveAllowWarning ? `${run.bundle_zip_url}${run.bundle_zip_url.includes('?') ? '&' : '?'}allow_warning=true` : run.bundle_zip_url)
     : null;
   const mp4DownloadHref = exportResult?.download_url
     ? buildDownloadUrl(exportResult.download_url, effectiveAllowWarning, true)
     : null;
+  const displayedWinScore = run.exported
+    ? run.win_score_awarded
+    : run.win_score_awarded + (exportResult?.win_score_delta ?? 0);
 
   const badgeTone = hardBlocked
     ? 'pill-red'
@@ -146,7 +153,7 @@ export function Step4AuditExport({
             Model: {run.video_model}
           </span>
           <span className="pill pill-tint tabular-nums">
-            win_score +{run.win_score_awarded + (exportResult?.win_score_delta ?? 0)}
+            win_score +{displayedWinScore}
           </span>
           {stage2Retries > 0 && (
             <span className="pill pill-amber tabular-nums">
@@ -280,7 +287,7 @@ export function Step4AuditExport({
           </button>
 
           <div className="export-row-secondary">
-            {zipHref && (!softWarning || effectiveAllowWarning) ? (
+            {zipHref ? (
               <a
                 href={zipHref}
                 download={`videolab-${run.id}-clips.zip`}

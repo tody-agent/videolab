@@ -214,6 +214,8 @@ const TERMINAL_EVENT_STATUSES = new Set([
   'completed',
   'completed_with_warnings',
   'policy_blocked',
+  'paused_step3',
+  'needs_frame_fix',
   'failed',
   'cancelled',
 ]);
@@ -274,6 +276,12 @@ export function subscribeRunEvents(
     stopPolling();
     es?.close();
   };
+}
+
+export function withCacheBust(url: string, version?: string | null): string {
+  if (!version) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}v=${encodeURIComponent(version)}`;
 }
 
 export function buildDownloadUrl(baseUrl: string, allowWarning = false, asAttachment = true): string {

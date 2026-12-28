@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App';
+import { subscribeRunEvents } from '../api/client';
+import { RecentRunsPopover } from '../components/RecentRunsPopover';
 import { ShotEditorDialog } from '../components/ShotEditorDialog';
 import { Step4AuditExport } from '../components/Step4AuditExport';
 import type {
@@ -549,5 +551,175 @@ describe('VideoLab Cupertino 4-Step Studio', () => {
     expect(screen.getByText('Nồi chiên mini')).toBeInTheDocument();
     expect(screen.getByText(/Gián đoạn/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Tiếp tục/i })).toBeInTheDocument();
+  });
+
+  it('does not double-count win_score after export refresh sets exported=true', () => {
+    const exportedRun = makeRunDetail({
+      status: 'completed',
+      exported: true,
+      win_score_awarded: 3,
+    });
+    render(
+      <Step4AuditExport
+        run={exportedRun}
+        exporting={false}
+        exportResult={{
+          download_url: '/api/runs/run_demo_1/media/output/final.mp4',
+          filename: 'videolab-run_demo_1.mp4',
+          win_score_delta: 2,
+          warning_confirmed: false,
+          exported: true,
+          bundle_zip_url: '/api/runs/run_demo_1/bundle.zip',
+        }}
+        onExport={vi.fn()}
+        onJumpToShot={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('win_score +3')).toBeInTheDocument();
+    expect(screen.queryByText('win_score +5')).not.toBeInTheDocument();
+  });
+
+  it('shows Chờ duyệt B3 and Cần sửa cảnh over interrupted and hides Tiếp tục on needs_frame_fix', async () => {
+    const mixedRuns: RunSummary[] = [
+      {
+        ...mockRecentRuns[1],
+        id: 'run_paused_1',
+        product_name: 'Son dưỡng môi',
+        status: 'paused_step3',
+        interrupted: true,
+        active: false,
+      },
+      {
+        ...mockRecentRuns[1],
+        id: 'run_fix_1',
+        product_name: 'Bình giữ nhiệt',
+        status: 'needs_frame_fix',
+        interrupted: true,
+        active: false,
+      },
+    ];
+    const user = userEvent.setup();
+    render(
+      <RecentRunsPopover
+        runs={mixedRuns}
+        onRefresh={vi.fn()}
+        onOpenRun={vi.fn()}
+        onResumeRun={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /Gần đây/i }));
+    expect(screen.getByText('Chờ duyệt B3')).toBeInTheDocument();
+    expect(screen.getByText('Cần sửa cảnh')).toBeInTheDocument();
+    expect(screen.queryByText('Gián đoạn')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Tiếp tục/i })).not.toBeInTheDocument();
+  });
+
+  it('closes EventSource immediately on paused_step3 and needs_frame_fix events', () => {
+    const instances: FakeES[] = [];
+    class FakeES {
+      url: string;
+      closed = false;
+      listeners = new Map<string, Array<(ev: MessageEvent) => void>>();
+      onerror: ((ev: Event) => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        instances.push(this);
+      }
+      addEventListener(name: string, fn: (ev: MessageEvent) => void) {
+        const list = this.listeners.get(name) ?? [];
+        list.push(fn);
+        this.listeners.set(name, list);
+      }
+      emit(name: string, data: unknown) {
+        const ev = new MessageEvent(name, { data: JSON.stringify(data) });
+        for (const fn of this.listeners.get(name) ?? []) fn(ev);
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+    vi.stubGlobal('EventSource', FakeES);
+    const onPoll = vi.fn();
+
+    const unsub1 = subscribeRunEvents('run_1', vi.fn(), onPoll);
+    instances[0].emit('paused_step3', {
+      seq: 1,
+      type: 'paused_step3',
+      run_id: 'run_1',
+      step: 3,
+      status: 'paused_step3',
+      message: 'Paused',
+      data: {},
+    });
+    expect(instances[0].closed).toBe(true);
+    unsub1();
+
+    const unsub2 = subscribeRunEvents('run_2', vi.fn(), onPoll);
+    instances[1].emit('needs_frame_fix', {
+      seq: 2,
+      type: 'needs_frame_fix',
+      run_id: 'run_2',
+      step: 3,
+      status: 'needs_frame_fix',
+      message: 'Needs fix',
+      data: {},
+    });
+    expect(instances[1].closed).toBe(true);
+    expect(onPoll).not.toHaveBeenCalled();
+    unsub2();
+  });
+
+  it('renders inline <video> with cache-bust src and appends allow_warning=true on warning download/ZIP links', async () => {
+    const warningRun = makeRunDetail({
+      status: 'completed_with_warnings',
+      updated_at: '2026-12-28T05:00:00Z',
+      qa2_result: {
+        passed: false,
+        temporal_product_consistency: false,
+        audio_policy_clean: true,
+        watermark_free: true,
+        visual_flow_and_pacing: true,
+        retry_route: 'motion_morph',
+        hard_blocked: false,
+        has_soft_warnings: true,
+        flagged_shot_indices: [2],
+        issues_vi: ['Hơi rung nhẹ'],
+        summary_vi: 'Còn cảnh báo mềm.',
+      },
+    });
+    const { container } = render(
+      <Step4AuditExport
+        run={warningRun}
+        exporting={false}
+        exportResult={{
+          download_url: '/api/runs/run_demo_1/media/output/final.mp4',
+          filename: 'videolab-run_demo_1.mp4',
+          win_score_delta: 0,
+          warning_confirmed: true,
+          exported: true,
+          bundle_zip_url: '/api/runs/run_demo_1/bundle.zip',
+        }}
+        onExport={vi.fn()}
+        onJumpToShot={vi.fn()}
+      />,
+    );
+
+    const video = container.querySelector('video');
+    expect(video).not.toBeNull();
+    expect(video).toHaveAttribute('controls');
+    expect(video).toHaveAttribute('playsinline');
+    expect(video?.getAttribute('src')).toBe(
+      `/api/runs/run_demo_1/media/output/final.mp4?v=${encodeURIComponent('2026-12-28T05:00:00Z')}`,
+    );
+
+    const mp4Link = screen.getByRole('link', { name: /Tải lại MP4/i });
+    expect(mp4Link.getAttribute('href')).toContain('download=1');
+    expect(mp4Link.getAttribute('href')).toContain('allow_warning=true');
+
+    const zipLink = screen.getByRole('link', { name: /Tải gói clip/i });
+    expect(zipLink.getAttribute('href')).toBe('/api/runs/run_demo_1/bundle.zip?allow_warning=true');
   });
 });

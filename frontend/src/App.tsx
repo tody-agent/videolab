@@ -104,6 +104,9 @@ export default function App() {
   const [refreshingPreflight, setRefreshingPreflight] = useState(false);
 
   const refreshDebounceRef = useRef<number | null>(null);
+  const selectedRunIdRef = useRef<string | null>(null);
+  const fetchSeqRef = useRef(0);
+  const switchSeqRef = useRef(0);
 
   // Sync theme preference changes
   useEffect(() => {
@@ -203,8 +206,10 @@ export default function App() {
   }, [refreshCharacters, refreshFormulas, refreshRules, refreshRecentRuns]);
 
   const fetchRunDetail = useCallback(async (runId: string, autoAdvance = false) => {
+    const seq = ++fetchSeqRef.current;
     try {
       const detail = await getRun(runId);
+      if (selectedRunIdRef.current !== runId || fetchSeqRef.current !== seq) return;
       setActiveRun(detail);
       if (autoAdvance) {
         setActiveStep(clampStep(detail.step));
@@ -236,6 +241,7 @@ export default function App() {
     const unsubscribe = subscribeRunEvents(
       runId,
       (ev: RunEvent) => {
+        if (selectedRunIdRef.current !== ev.run_id) return;
         setActiveRun((prev) => {
           if (!prev || prev.id !== ev.run_id) return prev;
           return {
@@ -302,6 +308,9 @@ export default function App() {
   }, [runId, runIsLive, fetchRunDetail, refreshFormulas, refreshRules, refreshRecentRuns]);
 
   const handleCreateRun = async (payload: CreateRunPayload) => {
+    const seq = ++switchSeqRef.current;
+    fetchSeqRef.current += 1;
+    setEditingShot(null);
     setSubmittingRun(true);
     setRunError(null);
     setExportResult(null);
@@ -311,55 +320,79 @@ export default function App() {
         video_model: settings?.default_video_model,
         profile_name: settings?.default_profile,
       });
+      if (switchSeqRef.current !== seq) return;
+      selectedRunIdRef.current = created.id;
       setActiveRun(created);
       setActiveView('studio');
       setActiveStep(2);
       void refreshRecentRuns();
     } catch (err) {
-      setRunError(err instanceof Error ? err.message : 'Không thể tạo lượt chạy mới.');
+      if (switchSeqRef.current === seq) {
+        setRunError(err instanceof Error ? err.message : 'Không thể tạo lượt chạy mới.');
+      }
     } finally {
-      setSubmittingRun(false);
+      if (switchSeqRef.current === seq) {
+        setSubmittingRun(false);
+      }
     }
   };
 
   const handleOpenRecentRun = async (summary: RunSummary) => {
+    const seq = ++switchSeqRef.current;
+    fetchSeqRef.current += 1;
+    selectedRunIdRef.current = summary.id;
+    setEditingShot(null);
     setExportResult(null);
     setRunError(null);
     setActiveView('studio');
     try {
       const detail = await getRun(summary.id);
+      if (switchSeqRef.current !== seq || selectedRunIdRef.current !== summary.id) return;
       setActiveRun(detail);
       setActiveStep(clampStep(detail.step));
     } catch (err) {
-      setRunError(err instanceof Error ? err.message : 'Không mở được lượt chạy.');
+      if (switchSeqRef.current === seq && selectedRunIdRef.current === summary.id) {
+        setRunError(err instanceof Error ? err.message : 'Không mở được lượt chạy.');
+      }
     }
   };
 
   const handleResumeRun = async (id: string) => {
+    const seq = ++switchSeqRef.current;
+    fetchSeqRef.current += 1;
+    selectedRunIdRef.current = id;
+    setEditingShot(null);
     setExportResult(null);
     setRunError(null);
     setActiveView('studio');
     try {
       const detail = await resumeRun(id);
+      if (switchSeqRef.current !== seq || selectedRunIdRef.current !== id) return;
       setActiveRun(detail);
       setActiveStep(clampStep(detail.step));
       void refreshRecentRuns();
     } catch (err) {
-      setRunError(err instanceof Error ? err.message : 'Không thể tiếp tục lượt chạy.');
+      if (switchSeqRef.current === seq && selectedRunIdRef.current === id) {
+        setRunError(err instanceof Error ? err.message : 'Không thể tiếp tục lượt chạy.');
+      }
     }
   };
 
   const handleContinueFromStep3 = async () => {
     if (!activeRun) return;
+    const targetId = activeRun.id;
     setContinuingRun(true);
     setRunError(null);
     try {
-      const updated = await continueRun(activeRun.id);
+      const updated = await continueRun(targetId);
+      if (selectedRunIdRef.current !== targetId) return;
       setActiveRun(updated);
       setActiveStep(4);
       void refreshRecentRuns();
     } catch (err) {
-      setRunError(err instanceof Error ? err.message : 'Không thể chuyển sang Bước 4.');
+      if (selectedRunIdRef.current === targetId) {
+        setRunError(err instanceof Error ? err.message : 'Không thể chuyển sang Bước 4.');
+      }
     } finally {
       setContinuingRun(false);
     }
@@ -367,9 +400,11 @@ export default function App() {
 
   const handleRegenerateShot = async (shotIndex: number, payload: RegenerateShotPayload) => {
     if (!activeRun) return;
+    const targetId = activeRun.id;
     setRegeneratingShot(true);
     try {
-      const updated = await regenerateShot(activeRun.id, shotIndex, payload);
+      const updated = await regenerateShot(targetId, shotIndex, payload);
+      if (selectedRunIdRef.current !== targetId) return;
       setActiveRun(updated);
       setExportResult(null);
       void refreshRecentRuns();
@@ -380,10 +415,12 @@ export default function App() {
 
   const handleExport = async (allowWarning: boolean) => {
     if (!activeRun) return;
+    const targetId = activeRun.id;
     setExportingRun(true);
     setRunError(null);
     try {
-      const res = await exportRun(activeRun.id, allowWarning);
+      const res = await exportRun(targetId, allowWarning);
+      if (selectedRunIdRef.current !== targetId) return;
       setExportResult(res);
       // Trigger direct attachment download with warning confirmation flag when required
       const downloadUrl = buildDownloadUrl(res.download_url, res.warning_confirmed, true);
@@ -395,11 +432,13 @@ export default function App() {
       a.click();
       a.remove();
 
-      void fetchRunDetail(activeRun.id, false);
+      void fetchRunDetail(targetId, false);
       void refreshFormulas();
       void refreshRecentRuns();
     } catch (err) {
-      setRunError(err instanceof Error ? err.message : 'Không thể xuất video.');
+      if (selectedRunIdRef.current === targetId) {
+        setRunError(err instanceof Error ? err.message : 'Không thể xuất video.');
+      }
     } finally {
       setExportingRun(false);
     }

@@ -58,8 +58,9 @@ videolab/
 │   ├── db.py                   # SQLite (runs, shots, characters, trend_formulas, qa_fix_rules)
 │   ├── models.py               # Pydantic schemas
 │   ├── policies/               # Quy tắc lọc từ khóa TikTok Shop Việt Nam
-│   └── pipeline/               # orchestrator, ingestor, agy_client, gflow_runner, learner,
-│                               # product_lock, script_planner, prompt_compiler, frame/video_gen,
+│   └── pipeline/               # orchestrator (bao gồm tạo frame/clip qua gflow_runner),
+│                               # ingestor, agy_client, gflow_runner, learner, product_lock,
+│                               # script_planner, policy_filter.py, prompt_compiler,
 │                               # qa_auditor, voice_tts, assembler
 ├── frontend/                   # React 18 + TypeScript + Vite (Cupertino Vanilla CSS, 4-step UI)
 ├── scripts/

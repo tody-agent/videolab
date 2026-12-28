@@ -13,6 +13,8 @@ const POPOVER_ID = 'recent-runs-popover';
 
 function getRunStatusMeta(run: RunSummary): { label: string; tone: string } {
   if (run.active) return { label: 'Đang chạy', tone: 'pill-tint' };
+  if (run.status === 'paused_step3') return { label: 'Chờ duyệt B3', tone: 'pill-tint' };
+  if (run.status === 'needs_frame_fix') return { label: 'Cần sửa cảnh', tone: 'pill-red' };
   if (run.interrupted) return { label: 'Gián đoạn', tone: 'pill-amber' };
   switch (run.status) {
     case 'completed':
@@ -21,10 +23,6 @@ function getRunStatusMeta(run: RunSummary): { label: string; tone: string } {
       return { label: 'Cảnh báo', tone: 'pill-amber' };
     case 'policy_blocked':
       return { label: 'Chặn vi phạm', tone: 'pill-red' };
-    case 'paused_step3':
-      return { label: 'Chờ duyệt B3', tone: 'pill-tint' };
-    case 'needs_frame_fix':
-      return { label: 'Cần sửa cảnh', tone: 'pill-red' };
     case 'failed':
       return { label: 'Lỗi', tone: 'pill-red' };
     case 'cancelled':
@@ -130,7 +128,7 @@ export function RecentRunsPopover({
                     <span>{formatRelativeTime(run.updated_at || run.created_at)}</span>
                   </span>
                 </button>
-                {run.interrupted && !run.active && (
+                {run.status === 'failed' && run.interrupted && !run.active && (
                   <button
                     type="button"
                     className="btn-quiet"
