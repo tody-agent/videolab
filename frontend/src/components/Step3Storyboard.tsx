@@ -1,4 +1,4 @@
-import { withCacheBust } from '../api/client';
+import { resolveApiUrl, withCacheBust } from '../api/client';
 import type { RunDetail, ShotSpec } from '../types';
 import { AlertIcon, ArrowRightIcon, CheckCircleIcon, EditIcon } from './Icons';
 
@@ -59,7 +59,7 @@ export function Step3Storyboard({
             {(lock?.reference_image_urls ?? []).slice(0, 3).map((url, idx) => (
               <img
                 key={url}
-                src={url}
+                src={resolveApiUrl(url)}
                 alt={`Ảnh khóa sản phẩm ${idx + 1}`}
                 className="lock-thumb"
               />

@@ -1,0 +1,20 @@
+[package]
+name = "videolab-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VideoLab Studio — Native Desktop App (Tauri v2 + Rust)"
+default-run = "videolab-studio"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+videolab-core = { path = "../crates/videolab-core" }
+axum = "0.7"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App';
-import { subscribeRunEvents } from '../api/client';
+import { normalizeVoicePreset, resolveApiUrl, subscribeRunEvents } from '../api/client';
 import { RecentRunsPopover } from '../components/RecentRunsPopover';
 import { ShotEditorDialog } from '../components/ShotEditorDialog';
 import { Step4AuditExport } from '../components/Step4AuditExport';
@@ -25,7 +25,7 @@ const mockCharacters: CharacterProfile[] = [
     body_path: null,
     face_url: '/api/characters/char_linh/media/face',
     body_url: null,
-    voice_id: 'vi-VN-HoaiMyNeural',
+    voice_id: 'vi_female_natural',
     notes: 'Review mỹ phẩm gần gũi',
     source: 'local',
     created_at: '2026-12-28T00:00:00Z',
@@ -37,7 +37,7 @@ const mockCharacters: CharacterProfile[] = [
     body_path: null,
     face_url: '/api/characters/char_nora/media/face',
     body_url: null,
-    voice_id: 'vi-VN-HoaiMyNeural',
+    voice_id: 'vi_female_natural',
     notes: 'Gia dụng Japandi',
     source: 'local',
     created_at: '2026-12-28T00:00:00Z',
@@ -98,7 +98,8 @@ const mockSettings: AppSettings = {
   default_profile: 'default',
   default_video_model: 'omni-1.2',
   agy_model: '',
-  default_voice_id: 'vi-VN-HoaiMyNeural',
+  default_voice_id: 'vi_female_natural',
+  burn_subtitles: true,
   bgm_enabled: false,
   bgm_filename: null,
   bgm_volume: 0.14,
@@ -115,7 +116,7 @@ const mockPreflight: PreflightResult = {
   ffmpeg: { installed: true, path: '/usr/bin/ffmpeg' },
   ffprobe: { installed: true, path: '/usr/bin/ffprobe' },
   yt_dlp: { installed: true, path: '/usr/bin/yt-dlp' },
-  edge_tts: { installed: true },
+  native_audio: { enabled: true, provider: 'omni-1.2/veo-lite' },
   rea_video: { installed: false, path: null },
   settings: mockSettings,
 };
@@ -782,5 +783,69 @@ describe('VideoLab Cupertino 4-Step Studio', () => {
       HTMLDialogElement.prototype.showModal = origShow;
       HTMLDialogElement.prototype.close = origClose;
     }
+  });
+
+  it('shows native-audio without requiring edge-tts and saves burn_subtitles + native voice preset', async () => {
+    let savedPatch: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      'fetch',
+      mockFetchImplementation((url, init) => {
+        if (url === '/api/settings' && init?.method === 'PUT') {
+          savedPatch = JSON.parse(String(init.body));
+          return new Response(
+            JSON.stringify({ ...mockSettings, ...savedPatch }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return null;
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const nav = screen.getByRole('navigation', { name: /danh mục chức năng/i });
+    await user.click(within(nav).getByRole('button', { name: /Kết nối & Tín dụng/i }));
+
+    expect(await screen.findByText('native-audio')).toBeInTheDocument();
+    expect(screen.queryByText(/^edge-tts$/i)).not.toBeInTheDocument();
+
+    const voiceSelect = screen.getByLabelText(/Âm thanh & giọng gốc trong video/i);
+    await user.selectOptions(voiceSelect, 'asmr_no_voice');
+
+    const subCheckbox = screen.getByRole('checkbox', {
+      name: /Đóng phụ đề tiếng Việt \(\.ass\) lên video/i,
+    });
+    expect(subCheckbox).toBeChecked();
+    await user.click(subCheckbox);
+    expect(subCheckbox).not.toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: /Lưu cài đặt/i }));
+
+    await waitFor(() => {
+      expect(savedPatch).not.toBeNull();
+    });
+    expect(savedPatch).toMatchObject({
+      default_voice_id: 'asmr_no_voice',
+      burn_subtitles: false,
+    });
+  });
+
+  it('prefixes relative /api URLs with window.__VIDEOLAB_API_BASE__ in Tauri mode and maps legacy voice IDs', () => {
+    const win = window as unknown as { __VIDEOLAB_API_BASE__?: string };
+    expect(resolveApiUrl('/api/runs/1/media/output/final.mp4')).toBe('/api/runs/1/media/output/final.mp4');
+    try {
+      win.__VIDEOLAB_API_BASE__ = 'http://127.0.0.1:49321/';
+      expect(resolveApiUrl('/api/runs/1/media/output/final.mp4')).toBe(
+        'http://127.0.0.1:49321/api/runs/1/media/output/final.mp4',
+      );
+      expect(resolveApiUrl('https://cdn.example.com/a.png')).toBe('https://cdn.example.com/a.png');
+    } finally {
+      delete win.__VIDEOLAB_API_BASE__;
+    }
+
+    expect(normalizeVoicePreset('vi-VN-HoaiMyNeural')).toBe('vi_female_natural');
+    expect(normalizeVoicePreset('vi-VN-NamMinhNeural')).toBe('vi_male_natural');
+    expect(normalizeVoicePreset('asmr_no_voice')).toBe('asmr_no_voice');
   });
 });

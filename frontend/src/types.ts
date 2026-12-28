@@ -246,6 +246,7 @@ export interface AppSettings {
   default_video_model: VideoModel;
   agy_model: string;
   default_voice_id: string;
+  burn_subtitles?: boolean;
   bgm_enabled: boolean;
   bgm_filename: string | null;
   bgm_volume: number;
@@ -279,7 +280,11 @@ export interface PreflightResult {
   ffmpeg: ToolCheck;
   ffprobe: ToolCheck;
   yt_dlp: ToolCheck;
-  edge_tts: { installed: boolean };
+  native_audio?: {
+    enabled: boolean;
+    provider?: string;
+  };
+  edge_tts?: { installed: boolean };
   rea_video: ToolCheck;
   settings: AppSettings;
 }

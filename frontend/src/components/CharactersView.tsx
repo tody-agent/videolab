@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { createCharacter, deleteCharacter } from '../api/client';
+import { createCharacter, deleteCharacter, normalizeVoicePreset, resolveApiUrl } from '../api/client';
 import type { CharacterProfile } from '../types';
 import { PlusIcon, TrashIcon, UploadIcon } from './Icons';
 
@@ -10,7 +10,7 @@ interface CharactersViewProps {
 
 export function CharactersView({ characters, onRefresh }: CharactersViewProps) {
   const [name, setName] = useState('');
-  const [voiceId, setVoiceId] = useState('vi-VN-HoaiMyNeural');
+  const [voiceId, setVoiceId] = useState('vi_female_natural');
   const [notes, setNotes] = useState('');
   const [faceFile, setFaceFile] = useState<File | null>(null);
   const [bodyFile, setBodyFile] = useState<File | null>(null);
@@ -84,7 +84,7 @@ export function CharactersView({ characters, onRefresh }: CharactersViewProps) {
               <div key={char.id} className="char-card">
                 <div className="char-head">
                   {char.face_url ? (
-                    <img src={char.face_url} alt={char.name} className="char-avatar" />
+                    <img src={resolveApiUrl(char.face_url)} alt={char.name} className="char-avatar" />
                   ) : (
                     <div className="char-avatar-fallback" aria-hidden="true">
                       {char.name.slice(0, 1).toUpperCase()}
@@ -95,7 +95,7 @@ export function CharactersView({ characters, onRefresh }: CharactersViewProps) {
                       {char.name}
                     </div>
                     <div className="mono" style={{ fontSize: 10.5, color: 'var(--ink-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {char.voice_id}
+                      {normalizeVoicePreset(char.voice_id)}
                     </div>
                   </div>
                 </div>
@@ -136,15 +136,16 @@ export function CharactersView({ characters, onRefresh }: CharactersViewProps) {
         </div>
 
         <div>
-          <label htmlFor="char-voice" className="field-label">Giọng đọc mặc định</label>
+          <label htmlFor="char-voice" className="field-label">Phong cách giọng gốc trong video</label>
           <select
             id="char-voice"
             className="select"
             value={voiceId}
             onChange={(e) => setVoiceId(e.target.value)}
           >
-            <option value="vi-VN-HoaiMyNeural">Hoài My (Nữ · VN)</option>
-            <option value="vi-VN-NamMinhNeural">Nam Minh (Nam · VN)</option>
+            <option value="vi_female_natural">Giọng nữ tự nhiên + âm thanh gốc (VN)</option>
+            <option value="vi_male_natural">Giọng nam rõ chữ + âm thanh gốc (VN)</option>
+            <option value="asmr_no_voice">Chỉ âm thanh ASMR sản phẩm (Không thoại)</option>
           </select>
         </div>
 

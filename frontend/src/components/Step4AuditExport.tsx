@@ -1,5 +1,11 @@
 import { useEffect, useState } from 'react';
-import { buildDownloadUrl, withCacheBust } from '../api/client';
+import {
+  buildDownloadUrl,
+  isNativeDesktop,
+  resolveApiUrl,
+  saveExportedFileNative,
+  withCacheBust,
+} from '../api/client';
 import type { ExportResponse, RunDetail } from '../types';
 import {
   AlertIcon,
@@ -88,9 +94,9 @@ export function Step4AuditExport({
       title: 'Chính sách thoại TikTok Shop',
       desc: qa2
         ? qa2.audio_policy_clean
-          ? 'Lời thoại trải nghiệm an toàn, không chứa từ cam kết tuyệt đối.'
+          ? 'Lời thoại và âm thanh gốc an toàn, không chứa từ cam kết tuyệt đối.'
           : 'Phát hiện câu thoại vi phạm chính sách TikTok Shop Việt Nam.'
-        : 'Đang nghe và kiểm tra thoại tiếng Việt.',
+        : 'Đang nghe và kiểm tra âm thanh gốc tiếng Việt.',
       state: !qa2 ? 'pending' : qa2.audio_policy_clean ? 'pass' : 'fail',
     },
   ];
@@ -99,8 +105,9 @@ export function Step4AuditExport({
   const inlineVideoUrl = withCacheBust(baseVideoUrl, run.updated_at);
   const effectiveAllowWarning = Boolean(warningConfirmed || exportResult?.warning_confirmed);
   const canDownloadZip = !hardBlocked && (isCompleted || (softWarning && effectiveAllowWarning)) && Boolean(run.bundle_zip_url);
-  const zipHref = canDownloadZip && run.bundle_zip_url
-    ? (effectiveAllowWarning ? `${run.bundle_zip_url}${run.bundle_zip_url.includes('?') ? '&' : '?'}allow_warning=true` : run.bundle_zip_url)
+  const resolvedBundleUrl = run.bundle_zip_url ? resolveApiUrl(run.bundle_zip_url) : null;
+  const zipHref = canDownloadZip && resolvedBundleUrl
+    ? (effectiveAllowWarning ? `${resolvedBundleUrl}${resolvedBundleUrl.includes('?') ? '&' : '?'}allow_warning=true` : resolvedBundleUrl)
     : null;
   const mp4DownloadHref = exportResult?.download_url
     ? buildDownloadUrl(exportResult.download_url, effectiveAllowWarning, true)
@@ -143,7 +150,7 @@ export function Step4AuditExport({
             />
           ) : (
             <div style={{ padding: 20, textAlign: 'center', color: '#a1a1aa', fontSize: 12.5 }}>
-              {run.progress_message || 'Đang ghép giọng đọc, phụ đề an toàn và video final.mp4...'}
+              {run.progress_message || 'Đang ghép clip có sẵn âm thanh gốc, phụ đề an toàn và video final.mp4...'}
             </div>
           )}
         </div>
@@ -170,7 +177,7 @@ export function Step4AuditExport({
               Kiểm duyệt TikTok Shop Việt Nam
             </h2>
             <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-secondary)' }}>
-              {qa2?.summary_vi || 'Đối chiếu hình ảnh, chữ nhãn, watermark và giọng đọc tiếng Việt.'}
+              {qa2?.summary_vi || 'Đối chiếu hình ảnh, chữ nhãn, watermark và âm thanh gốc tiếng Việt.'}
             </p>
           </div>
           <span className={`pill ${badgeTone}`}>{badgeText}</span>
@@ -266,7 +273,17 @@ export function Step4AuditExport({
                 {exportResult.win_score_delta > 0 ? ` (+${exportResult.win_score_delta} win_score)` : ' (+0 win_score)'}.
               </span>
               {mp4DownloadHref && (
-                <a href={mp4DownloadHref} download={exportResult.filename} style={{ color: 'inherit', fontWeight: 700, textDecoration: 'underline' }}>
+                <a
+                  href={mp4DownloadHref}
+                  download={exportResult.filename}
+                  style={{ color: 'inherit', fontWeight: 700, textDecoration: 'underline' }}
+                  onClick={(ev) => {
+                    if (isNativeDesktop()) {
+                      ev.preventDefault();
+                      void saveExportedFileNative(run.id, 'mp4', exportResult.filename, effectiveAllowWarning);
+                    }
+                  }}
+                >
                   Tải lại MP4
                 </a>
               )}
@@ -293,6 +310,17 @@ export function Step4AuditExport({
                 download={`videolab-${run.id}-clips.zip`}
                 className="btn-secondary"
                 style={{ flex: 1 }}
+                onClick={(ev) => {
+                  if (isNativeDesktop()) {
+                    ev.preventDefault();
+                    void saveExportedFileNative(
+                      run.id,
+                      'zip',
+                      `videolab-${run.id}-clips.zip`,
+                      effectiveAllowWarning,
+                    );
+                  }
+                }}
               >
                 <DownloadIcon size={14} />
                 <span>Tải gói clip (.zip)</span>

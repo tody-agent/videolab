@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { resolveApiUrl } from '../api/client';
 import type { LessonCard, NarrativeBeat, RunDetail } from '../types';
 import { ArrowRightIcon, CheckCircleIcon } from './Icons';
 
@@ -98,9 +99,9 @@ export function Step2Learn({ run, onGoToStep3, onOpenLibrary }: Step2LearnProps)
 
           <div className="source-frame">
             {run.contact_sheet_url ? (
-              <img src={run.contact_sheet_url} alt="Contact sheet video mẫu" />
+              <img src={resolveApiUrl(run.contact_sheet_url)} alt="Contact sheet video mẫu" />
             ) : run.shots[0]?.frame_url ? (
-              <img src={run.shots[0].frame_url} alt="Khung hình tham khảo" />
+              <img src={resolveApiUrl(run.shots[0].frame_url)} alt="Khung hình tham khảo" />
             ) : (
               <div style={{ padding: 16, textAlign: 'center', color: 'var(--ink-secondary)', fontSize: 12 }}>
                 {run.pinned_formula ? `Công thức ghim: ${run.pinned_formula.title}` : 'Đang tách khung hình từ video nguồn...'}
