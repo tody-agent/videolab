@@ -45,6 +45,8 @@ export function CharactersView({ characters, onRefresh }: CharactersViewProps) {
       setNotes('');
       setFaceFile(null);
       setBodyFile(null);
+      if (faceRef.current) faceRef.current.value = '';
+      if (bodyRef.current) bodyRef.current.value = '';
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể lưu nhân vật.');
@@ -159,12 +161,14 @@ export function CharactersView({ characters, onRefresh }: CharactersViewProps) {
         </div>
 
         <div>
-          <span className="field-label">Ảnh chân dung (bắt buộc)</span>
+          <label htmlFor="char-face-file" className="field-label">Ảnh chân dung (bắt buộc)</label>
           <input
+            id="char-face-file"
             ref={faceRef}
             type="file"
             accept="image/png,image/jpeg,image/webp"
             className="sr-only"
+            aria-label="Ảnh chân dung (bắt buộc)"
             onChange={(e) => setFaceFile(e.target.files?.[0] ?? null)}
           />
           <button type="button" className="photo-upload-btn" onClick={() => faceRef.current?.click()}>
@@ -176,12 +180,14 @@ export function CharactersView({ characters, onRefresh }: CharactersViewProps) {
         </div>
 
         <div>
-          <span className="field-label">Ảnh toàn thân (tùy chọn)</span>
+          <label htmlFor="char-body-file" className="field-label">Ảnh toàn thân (tùy chọn)</label>
           <input
+            id="char-body-file"
             ref={bodyRef}
             type="file"
             accept="image/png,image/jpeg,image/webp"
             className="sr-only"
+            aria-label="Ảnh toàn thân (tùy chọn)"
             onChange={(e) => setBodyFile(e.target.files?.[0] ?? null)}
           />
           <button type="button" className="photo-upload-btn" onClick={() => bodyRef.current?.click()}>

@@ -23,10 +23,19 @@ _TOKEN_RE = re.compile(r"\b[A-Z0-9][A-Z0-9%+\-]{1,15}\b")
 def _normalize_image_to_png(src_path: Path, dest_path: Path) -> Path:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src_path) as img:
-        transposed = ImageOps.exif_transpose(img).convert("RGB")
-        if max(transposed.size) > _MAX_REF_EDGE:
-            transposed.thumbnail((_MAX_REF_EDGE, _MAX_REF_EDGE), Image.Resampling.LANCZOS)
-        transposed.save(dest_path, format="PNG")
+        has_palette_alpha = img.mode == "P" and "transparency" in img.info
+        transposed = ImageOps.exif_transpose(img)
+        if transposed.mode in ("RGBA", "LA", "PA") or (
+            transposed.mode == "P" and (has_palette_alpha or "transparency" in transposed.info)
+        ):
+            rgba = transposed.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (246, 244, 240, 255))
+            normalized = Image.alpha_composite(bg, rgba).convert("RGB")
+        else:
+            normalized = transposed.convert("RGB")
+        if max(normalized.size) > _MAX_REF_EDGE:
+            normalized.thumbnail((_MAX_REF_EDGE, _MAX_REF_EDGE), Image.Resampling.LANCZOS)
+        normalized.save(dest_path, format="PNG")
     return dest_path
 
 
@@ -57,7 +66,12 @@ def _extract_candidate_frames(source_video: Path, refs_dir: Path) -> list[Path]:
             "1",
             str(out_png),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"ffmpeg candidate frame extraction timed out after 30s for {source_video}"
+            ) from exc
         if proc.returncode == 0 and out_png.is_file():
             candidates.append(out_png)
     if not candidates:

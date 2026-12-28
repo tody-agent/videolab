@@ -576,3 +576,41 @@ async def test_ingest_source_rejects_invalid_url_even_with_uploaded_file(
     assert res["source_url"] == good_url
     assert Path(res["source_video_path"]).is_file()
 
+
+async def test_extract_json_is_error_empty_userinfo_and_preflight_ytdlp_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Exit-0 envelope with is_error: true raises AgyError (with auth classification)
+    with pytest.raises(AgyError) as err_exc:
+        extract_json_object(json.dumps({"is_error": True, "result": "Model quota exceeded"}))
+    assert "quota" in str(err_exc.value).lower()
+    assert err_exc.value.signed_out is False
+
+    with pytest.raises(AgyError) as auth_exc:
+        extract_json_object(json.dumps({"is_error": True, "error": "Please sign in first"}))
+    assert auth_exc.value.signed_out is True
+
+    # Empty userinfo @tiktok.com must be rejected
+    assert validate_tiktok_url("https://@tiktok.com/@creator/video/123456") is False
+    assert validate_tiktok_url("https://www.tiktok.com/@creator/video/123456") is True
+
+    # preflight_check detects yt_dlp Python module when yt-dlp binary is not on PATH
+    import shutil as _shutil
+
+    real_which = _shutil.which
+
+    def no_ytdlp_which(name: str) -> str | None:
+        if name == "yt-dlp":
+            return None
+        return real_which(name)
+
+    monkeypatch.setattr("backend.pipeline.gflow_runner.shutil.which", no_ytdlp_which)
+    monkeypatch.setattr(
+        "backend.pipeline.gflow_runner.importlib.util.find_spec",
+        lambda name: object() if name == "yt_dlp" else None,
+    )
+    pf = await GflowRunner(demo_mode=True).preflight_check(profile="default")
+    assert pf["yt_dlp"]["installed"] is True
+    assert pf["yt_dlp"]["path"] is not None
+
+

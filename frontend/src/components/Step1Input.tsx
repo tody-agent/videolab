@@ -216,6 +216,7 @@ export function Step1Input({
               const f = e.target.files?.[0] ?? null;
               setUploadedVideo(f);
               setLocalError(null);
+              e.target.value = '';
             }}
           />
 
@@ -231,7 +232,10 @@ export function Step1Input({
             <button
               type="button"
               className="btn-quiet"
-              onClick={() => setUploadedVideo(null)}
+              onClick={() => {
+                setUploadedVideo(null);
+                if (videoInputRef.current) videoInputRef.current.value = '';
+              }}
               aria-label="Gỡ file video đã tải"
             >
               <XIcon size={12} />

@@ -114,13 +114,18 @@ export function ShotEditorDialog({
     }
 
     const submittedKey = `${shot.run_id}:${shot.id ?? shot.shot_index}`;
+    const trimmedPrompt = imagePromptEn.trim();
+    const initialPrompt = (shot.image_prompt_en || '').trim();
+    const payload: RegenerateShotPayload = {
+      script_vi: scriptVi.trim(),
+      background_vi: backgroundVi.trim(),
+      duration_sec: parsedDuration,
+    };
+    if (trimmedPrompt !== initialPrompt) {
+      payload.image_prompt_en = trimmedPrompt;
+    }
     try {
-      await onRegenerate(shot.shot_index, {
-        script_vi: scriptVi.trim(),
-        background_vi: backgroundVi.trim(),
-        image_prompt_en: imagePromptEn.trim(),
-        duration_sec: parsedDuration,
-      });
+      await onRegenerate(shot.shot_index, payload);
       if (currentShotKeyRef.current === submittedKey && dialogRef.current?.open) {
         dialogRef.current.close();
       }

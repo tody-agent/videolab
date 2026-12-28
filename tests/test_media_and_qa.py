@@ -645,3 +645,61 @@ async def test_synthesize_shot_tts_extensionless_path_preserves_live_audio(
     info = _ffprobe_json(out_no_ext)
     assert info["format"]["format_name"] == "wav"
 
+
+def test_to_int_list_rejects_bool_and_non_integral_floats() -> None:
+    from backend.pipeline.qa_auditor import _to_int_list
+
+    assert _to_int_list([True, False, 1.9, "2"]) == [2]
+    assert _to_int_list([1.0, "3", -1, float("nan"), float("inf")]) == [1, 3]
+
+
+def test_assembler_nan_bgm_volume_falls_back_to_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import backend.pipeline.assembler as assembler_mod
+
+    clip = tmp_path / "clip.mp4"
+    tts = tmp_path / "tts.wav"
+    bgm = tmp_path / "bgm.mp3"
+    clip.write_bytes(b"clip")
+    tts.write_bytes(b"tts")
+    bgm.write_bytes(b"bgm")
+
+    captured_cmds: list[list[str]] = []
+
+    def fake_run_ffmpeg(cmd: list[str], *, timeout: int, label: str) -> None:
+        captured_cmds.append(cmd)
+
+    monkeypatch.setattr(assembler_mod, "_run_ffmpeg", fake_run_ffmpeg)
+    monkeypatch.setattr(assembler_mod, "probe_audio_duration", lambda _p: 2.0)
+    monkeypatch.setattr(
+        assembler_mod,
+        "probe_video",
+        lambda _p: {
+            "duration_sec": 3.0,
+            "has_audio": True,
+            "width": 1080,
+            "height": 1920,
+            "fps": 30.0,
+            "video_codec": "h264",
+        },
+    )
+    monkeypatch.setattr(assembler_mod, "_probe_audio_stream_info", lambda _p: ("aac", 44100, 2))
+
+    assemble_final_video(
+        clips=[clip],
+        tts_files=[tts],
+        scripts=["Xin chào"],
+        out_mp4=tmp_path / "final.mp4",
+        out_srt=tmp_path / "sub.srt",
+        out_ass=tmp_path / "sub.ass",
+        bgm_path=bgm,
+        bgm_volume=float("nan"),
+    )
+
+    final_cmd = captured_cmds[-1]
+    fc = final_cmd[final_cmd.index("-filter_complex") + 1]
+    assert "volume=0.140" in fc
+    assert "volume=1.000" not in fc
+
+

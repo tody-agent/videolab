@@ -72,20 +72,32 @@ def probe_audio_duration(audio_path: Path) -> float:
     if audio_stream is None:
         raise VoiceTtsError(f"No audio stream found in {target}")
 
-    raw_dur = fmt.get("duration") or audio_stream.get("duration") or 0.0
-    try:
-        duration = float(raw_dur)
-    except (TypeError, ValueError) as exc:
-        raise VoiceTtsError(f"Invalid audio duration for {target}: {raw_dur!r}") from exc
+    duration: float | None = None
+    for candidate in (fmt.get("duration"), audio_stream.get("duration")):
+        if candidate is None or candidate == "":
+            continue
+        try:
+            parsed = float(candidate)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(parsed) and parsed > 0:
+            duration = parsed
+            break
 
-    if duration <= 0:
-        raise VoiceTtsError(f"Measured audio duration is not positive for {target}")
+    if duration is None:
+        raise VoiceTtsError(f"Invalid or non-positive audio duration for {target}")
     return round(duration, 3)
 
 
 def compute_target_duration(tts_sec: float, video_model: str = "omni-1.2") -> int:
     """Compute target video generation duration in seconds from measured TTS length."""
-    spoken_sec = max(0.0, float(tts_sec))
+    try:
+        parsed_sec = float(tts_sec)
+    except (TypeError, ValueError) as exc:
+        raise VoiceTtsError(f"Invalid TTS duration: {tts_sec!r}") from exc
+    if not math.isfinite(parsed_sec):
+        raise VoiceTtsError(f"Non-finite TTS duration: {tts_sec!r}")
+    spoken_sec = max(0.0, parsed_sec)
     model = (video_model or "omni-1.2").strip().lower()
     if model == "veo-lite":
         if spoken_sec > VEO_LITE_SAFE_SPEECH_SEC:

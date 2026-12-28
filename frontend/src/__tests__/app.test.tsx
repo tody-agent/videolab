@@ -722,4 +722,45 @@ describe('VideoLab Cupertino 4-Step Studio', () => {
     const zipLink = screen.getByRole('link', { name: /Tải gói clip/i });
     expect(zipLink.getAttribute('href')).toBe('/api/runs/run_demo_1/bundle.zip?allow_warning=true');
   });
+
+  it('omits unchanged image_prompt_en when editing background_vi in ShotEditorDialog', async () => {
+    const user = userEvent.setup();
+    const onRegenerate = vi.fn().mockResolvedValue(undefined);
+    const shot = makeShot(0);
+    // jsdom lacks HTMLDialogElement.showModal/close
+    const origShow = HTMLDialogElement.prototype.showModal;
+    const origClose = HTMLDialogElement.prototype.close;
+    HTMLDialogElement.prototype.showModal = function () {
+      this.setAttribute('open', '');
+    };
+    HTMLDialogElement.prototype.close = function () {
+      this.removeAttribute('open');
+      this.dispatchEvent(new Event('close'));
+    };
+
+    try {
+      render(
+        <ShotEditorDialog
+          shot={shot}
+          busy={false}
+          onClose={vi.fn()}
+          onRegenerate={onRegenerate}
+        />,
+      );
+
+      const bgInput = await screen.findByDisplayValue('Bàn gỗ nắng sáng');
+      await user.clear(bgInput);
+      await user.type(bgInput, 'Bàn đá cẩm thạch tối giản');
+      await user.click(screen.getByRole('button', { name: /Tạo lại cảnh này/i }));
+
+      await waitFor(() => expect(onRegenerate).toHaveBeenCalledTimes(1));
+      const [idx, payload] = onRegenerate.mock.calls[0];
+      expect(idx).toBe(0);
+      expect(payload.background_vi).toBe('Bàn đá cẩm thạch tối giản');
+      expect('image_prompt_en' in payload).toBe(false);
+    } finally {
+      HTMLDialogElement.prototype.showModal = origShow;
+      HTMLDialogElement.prototype.close = origClose;
+    }
+  });
 });

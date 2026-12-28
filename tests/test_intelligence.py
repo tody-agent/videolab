@@ -631,3 +631,31 @@ async def test_script_planner_veo_lite_caps_narration_and_sanitizes_policy() -> 
     assert 15.0 <= total_dur <= 22.0
     for s in demo_shots:
         assert check_text_policy(s.script_vi) == []
+
+
+def test_policy_filter_blocks_bare_sdt_and_phone_digits() -> None:
+    assert check_text_policy("Nhắn sđt để nhận mã nhé") != []
+    for raw in (
+        "Nhắn sđt 0912345678 để chốt đơn",
+        "Liên hệ zalo 0912345678 ngay",
+        "Nhắn sđt: 0912 345 678",
+        "zalo: 0912.345.678",
+    ):
+        sanitized = sanitize_text_deterministic(raw)
+        assert "0912" not in sanitized
+        assert "912345678" not in sanitized
+        assert "dưới9123" not in sanitized
+        assert check_text_policy(sanitized) == []
+
+
+def test_normalize_image_to_png_composites_alpha_onto_studio_bg(tmp_path: Path) -> None:
+    from backend.pipeline.product_lock import _normalize_image_to_png
+
+    src = tmp_path / "transparent.png"
+    dst = tmp_path / "normalized.png"
+    Image.new("RGBA", (64, 64), (0, 0, 0, 0)).save(src, format="PNG")
+    _normalize_image_to_png(src, dst)
+    with Image.open(dst) as out:
+        assert out.mode == "RGB"
+        assert out.getpixel((10, 10)) == (246, 244, 240)
+

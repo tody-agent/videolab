@@ -221,6 +221,11 @@ export default function App() {
 
   // Subscribe to SSE while activeRun is running/queued
   const runId = activeRun?.id ?? null;
+  useEffect(() => {
+    setContinuingRun(false);
+    setRegeneratingShot(false);
+    setExportingRun(false);
+  }, [runId]);
   const runIsLive = Boolean(
     activeRun && (activeRun.active || activeRun.status === 'queued' || activeRun.status === 'running'),
   );
@@ -394,7 +399,9 @@ export default function App() {
         setRunError(err instanceof Error ? err.message : 'Không thể chuyển sang Bước 4.');
       }
     } finally {
-      setContinuingRun(false);
+      if (selectedRunIdRef.current === targetId) {
+        setContinuingRun(false);
+      }
     }
   };
 
@@ -409,7 +416,9 @@ export default function App() {
       setExportResult(null);
       void refreshRecentRuns();
     } finally {
-      setRegeneratingShot(false);
+      if (selectedRunIdRef.current === targetId) {
+        setRegeneratingShot(false);
+      }
     }
   };
 
@@ -440,7 +449,9 @@ export default function App() {
         setRunError(err instanceof Error ? err.message : 'Không thể xuất video.');
       }
     } finally {
-      setExportingRun(false);
+      if (selectedRunIdRef.current === targetId) {
+        setExportingRun(false);
+      }
     }
   };
 

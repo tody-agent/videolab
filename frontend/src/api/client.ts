@@ -261,6 +261,9 @@ export function subscribeRunEvents(
     for (const eventName of KNOWN_SSE_EVENTS) {
       es.addEventListener(eventName, handleMessage as EventListener);
     }
+    es.onopen = () => {
+      stopPolling();
+    };
     es.onmessage = handleMessage;
     es.onerror = () => {
       if (!closed) {

@@ -22,6 +22,7 @@ export function TrendLibraryView({
   const [category, setCategory] = useState('Tất cả');
   const [query, setQuery] = useState('');
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [ruleError, setRuleError] = useState<string | null>(null);
 
   const normalizedQ = query.trim().toLocaleLowerCase('vi');
   const filteredFormulas = formulas.filter((f) => {
@@ -37,9 +38,12 @@ export function TrendLibraryView({
 
   const handleToggleRule = async (rule: QaFixRule) => {
     setTogglingId(rule.id);
+    setRuleError(null);
     try {
       await toggleQaRule(rule.id, !rule.enabled);
       await onRefreshRules();
+    } catch (err) {
+      setRuleError(err instanceof Error ? err.message : 'Không thể cập nhật quy tắc QA.');
     } finally {
       setTogglingId(null);
     }
@@ -143,6 +147,11 @@ export function TrendLibraryView({
         </>
       ) : (
         <div className="view-panel" style={{ flex: 1, minHeight: 0, padding: 0, overflow: 'hidden' }}>
+          {ruleError && (
+            <div className="banner banner-red" role="alert" style={{ margin: '12px 12px 0' }}>
+              <span>{ruleError}</span>
+            </div>
+          )}
           <div className="scroll-region" style={{ flex: 1, minHeight: 0 }}>
             {qaRules.length === 0 ? (
               <div style={{ padding: 28, textAlign: 'center', color: 'var(--ink-secondary)', fontSize: 13 }}>

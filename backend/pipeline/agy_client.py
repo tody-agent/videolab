@@ -117,6 +117,15 @@ def extract_json_object(raw: str) -> dict[str, Any]:
 
     direct = _try_parse_dict(raw.strip())
     if direct is not None:
+        if direct.get("is_error") is True:
+            msg = ""
+            for field in ("result", "error", "message"):
+                val = direct.get(field)
+                if isinstance(val, str) and val.strip():
+                    msg = val.strip()
+                    break
+            msg = msg or "agy CLI returned is_error=true"
+            raise AgyError(msg[:400], signed_out=_is_auth_error(msg))
         if set(direct.keys()).issubset(_ENVELOPE_KEYS):
             for field in _ENVELOPE_TEXT_FIELDS:
                 inner = direct.get(field)

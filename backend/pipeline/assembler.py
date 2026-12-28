@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -368,7 +369,13 @@ def assemble_final_video(
         ]
 
         if resolved_bgm is not None:
-            vol = max(0.0, min(1.0, float(bgm_volume)))
+            try:
+                raw_vol = float(bgm_volume)
+            except (TypeError, ValueError):
+                raw_vol = 0.14
+            if not math.isfinite(raw_vol):
+                raw_vol = 0.14
+            vol = max(0.0, min(1.0, raw_vol))
             fc_parts.append(
                 f"[{n}:a]aresample={TARGET_SAMPLE_RATE},"
                 f"aformat=sample_fmts=fltp:channel_layouts=stereo,"

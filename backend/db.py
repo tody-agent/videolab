@@ -1226,6 +1226,10 @@ class Database:
 
     def add_or_bump_qa_rule(self, rule: QaFixRule) -> QaFixRule:
         rule_text = rule.rule_en.strip()
+        if not rule_text:
+            raise ValueError("rule_en must not be blank")
+        category = rule.category.strip()
+        failure_type = rule.failure_type.strip()
         norm = rule_text.lower()
         with self._lock:
             existing = self._conn.execute(
@@ -1233,7 +1237,7 @@ class Database:
                 SELECT * FROM qa_fix_rules
                 WHERE category = ? AND failure_type = ? AND rule_en_norm = ?
                 """,
-                (rule.category, rule.failure_type, norm),
+                (category, failure_type, norm),
             ).fetchone()
             if existing is not None:
                 source_note = existing["source_note"] or rule.source_note
@@ -1261,8 +1265,8 @@ class Database:
                 """,
                 (
                     rule.id,
-                    rule.category,
-                    rule.failure_type,
+                    category,
+                    failure_type,
                     rule_text,
                     norm,
                     rule.source_note,

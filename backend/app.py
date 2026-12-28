@@ -919,6 +919,11 @@ def create_app(
         if database.get_run(run_id) is None:
             raise HTTPException(status_code=404, detail="Run not found")
         req = body or ExportRequest()
+        if orch.is_run_active(run_id) or orch.is_run_locked(run_id):
+            raise HTTPException(
+                status_code=409,
+                detail="Lượt chạy đang được xử lý, vui lòng chờ hoàn tất.",
+            )
         async with orch.get_run_lock(run_id):
             run = database.get_run(run_id)
             if run is None:

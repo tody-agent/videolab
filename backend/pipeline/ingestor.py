@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -42,7 +43,7 @@ def validate_tiktok_url(url: str) -> bool:
 
     if parsed.scheme.lower() not in {"http", "https"}:
         return False
-    if parsed.username or parsed.password:
+    if parsed.username or parsed.password or "@" in parsed.netloc:
         return False
 
     host = (parsed.hostname or "").lower().rstrip(".")
@@ -76,20 +77,24 @@ def probe_video(path: Path) -> dict[str, Any]:
     if not ffprobe:
         raise IngestError("ffprobe is not installed or not on PATH")
 
-    proc = subprocess.run(
-        [
-            ffprobe,
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-            str(video_path),
-        ],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise IngestError(f"ffprobe timed out after 30s for {video_path}") from exc
     if proc.returncode != 0:
         raise IngestError(
             f"ffprobe failed for {video_path}: {(proc.stderr or '').strip()[:300]}"
@@ -108,11 +113,17 @@ def probe_video(path: Path) -> dict[str, Any]:
     if video_stream is None:
         raise IngestError(f"No video stream found in {video_path}")
 
-    raw_duration = fmt.get("duration") or video_stream.get("duration") or 0.0
-    try:
-        duration_sec = float(raw_duration)
-    except (TypeError, ValueError):
-        duration_sec = 0.0
+    duration_sec = 0.0
+    for candidate in (fmt.get("duration"), video_stream.get("duration")):
+        if candidate is None or candidate == "":
+            continue
+        try:
+            parsed_dur = float(candidate)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(parsed_dur) and parsed_dur >= 0.0:
+            duration_sec = parsed_dur
+            break
 
     fps = _parse_fps(video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate"))
 
@@ -275,7 +286,10 @@ def generate_demo_source_video(out_path: Path, duration_sec: float = 4.0) -> Pat
             "+faststart",
             str(target),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired as exc:
+            raise IngestError("ffmpeg demo source generation timed out after 120s") from exc
         if proc.returncode != 0:
             raise IngestError(
                 f"ffmpeg demo source generation failed: {(proc.stderr or '').strip()[:400]}"
@@ -326,8 +340,11 @@ def _download_with_ytdlp(
     if expected.is_file():
         return expected
 
+    video_exts = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
     candidates = sorted(
-        p for p in out_dir.glob("source.*") if p.is_file() and p.suffix.lower() != ".part"
+        p
+        for p in out_dir.glob("source.*")
+        if p.is_file() and p.suffix.lower() in video_exts
     )
     if not candidates:
         raise IngestError("yt-dlp exited successfully but no source video file was saved")
@@ -335,22 +352,26 @@ def _download_with_ytdlp(
     found = candidates[0]
     ffmpeg = shutil.which("ffmpeg")
     if found.suffix.lower() != ".mp4" and ffmpeg:
-        remux = subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                str(found),
-                "-c",
-                "copy",
-                str(expected),
-            ],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            remux = subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(found),
+                    "-c",
+                    "copy",
+                    str(expected),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise IngestError(f"ffmpeg remux timed out after 120s for {found}") from exc
         if remux.returncode == 0 and expected.is_file():
             found.unlink(missing_ok=True)
             return expected

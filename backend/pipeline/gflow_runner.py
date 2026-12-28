@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import inspect
 import json
 import re
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -501,18 +503,21 @@ def _composite_product_card(product_img: Image.Image) -> Image.Image:
     )
 
     inner_pad = 24
+    transposed = ImageOps.exif_transpose(product_img).convert("RGBA")
     fitted = ImageOps.contain(
-        product_img.convert("RGBA"),
+        transposed,
         (card_w - inner_pad * 2, card_h - inner_pad * 2),
         Image.Resampling.LANCZOS,
     )
-    mask = Image.new("L", fitted.size, 0)
+    white_bg = Image.new("RGBA", fitted.size, (255, 255, 255, 255))
+    composited = Image.alpha_composite(white_bg, fitted)
+    mask = Image.new("L", composited.size, 0)
     ImageDraw.Draw(mask).rounded_rectangle(
-        (0, 0, fitted.width, fitted.height), radius=22, fill=255
+        (0, 0, composited.width, composited.height), radius=22, fill=255
     )
-    fx = pad + (card_w - fitted.width) // 2
-    fy = pad + (card_h - fitted.height) // 2
-    layer.paste(fitted, (fx, fy), mask)
+    fx = pad + (card_w - composited.width) // 2
+    fy = pad + (card_h - composited.height) // 2
+    layer.paste(composited, (fx, fy), mask)
     return layer
 
 
@@ -566,9 +571,9 @@ def render_demo_frame(
     )
     canvas = _decorate_editorial_backdrop(gradient, theme)
 
-    # Keep hero comfortably inside TikTok 9:16 safe zone (away from right 15% and bottom 22%)
+    # Keep hero and label inside top ~66% of 9:16 frame so burned-in ASS captions (MarginV=440) never overlap.
     hero_center_x = int(width * 0.47) if aspect == "9:16" else width // 2
-    hero_bottom_y = int(height * 0.72) if aspect == "9:16" else int(height * 0.78)
+    hero_bottom_y = int(height * 0.61) if aspect == "9:16" else int(height * 0.78)
 
     loaded_ref: Image.Image | None = None
     for ref in refs or []:
@@ -576,7 +581,7 @@ def render_demo_frame(
         if ref_path.is_file():
             try:
                 with Image.open(ref_path) as img:
-                    loaded_ref = img.copy()
+                    loaded_ref = ImageOps.exif_transpose(img).convert("RGBA")
                 break
             except OSError:
                 continue
@@ -587,7 +592,7 @@ def render_demo_frame(
         hero = _draw_amber_bottle_mockup(product_name, theme["accent_rgb"])
 
     paste_x = hero_center_x - hero.width // 2
-    paste_y = max(int(height * 0.16), hero_bottom_y - hero.height)
+    paste_y = max(int(height * 0.14), hero_bottom_y - hero.height)
     canvas.alpha_composite(hero, dest=(paste_x, paste_y))
 
     # Top editorial pill inside safe zone
@@ -603,14 +608,14 @@ def render_demo_frame(
         fg_rgb=theme["pill_fg"],
     )
 
-    # Product caption pill above bottom 22% safe zone (y < 1498 on 1920h)
+    # Product caption pill inside top ~66% safe zone above burned-in TikTok .ass captions
     caption = product_name.strip()
     if caption:
         cap_font = _load_font(32, bold=True)
         _draw_pill(
             canvas,
             center_x=hero_center_x,
-            center_y=int(height * 0.75) if aspect == "9:16" else int(height * 0.87),
+            center_y=int(height * 0.645) if aspect == "9:16" else int(height * 0.87),
             text=caption[:34],
             font=cap_font,
             bg_rgba=theme["pill_bg"],
@@ -713,7 +718,13 @@ def render_demo_clip(
             ]
         )
 
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise GflowError(
+            "ffmpeg demo clip rendering timed out after 120s",
+            exit_code=124,
+        ) from exc
     if proc.returncode != 0:
         raise GflowError(
             f"ffmpeg demo clip rendering failed: {(proc.stderr or '').strip()[:400]}",
@@ -797,9 +808,12 @@ class GflowRunner:
         """Create a Google Flow project scoped to a single run and Chrome profile."""
         if not title or not title.strip():
             raise ValueError("title must not be empty")
+        clean_profile = (profile or "").strip()
+        if not clean_profile:
+            raise ValueError("profile must not be empty")
         if self.demo_mode:
-            async with self._profile_lock(profile):
-                digest = hashlib.sha1(f"{profile}:{title}".encode("utf-8")).hexdigest()[:8]
+            async with self._profile_lock(clean_profile):
+                digest = hashlib.sha1(f"{clean_profile}:{title}".encode("utf-8")).hexdigest()[:8]
                 return f"demo-proj-{digest}"
 
         cmd = [
@@ -809,10 +823,10 @@ class GflowRunner:
             "--title",
             title.strip(),
             "--profile",
-            profile,
+            clean_profile,
             "--json",
         ]
-        result = await self._run_cmd(cmd, profile=profile)
+        result = await self._run_cmd(cmd, profile=clean_profile)
         stdout = (result.stdout or "").strip()
         try:
             payload = json.loads(stdout)
@@ -930,6 +944,14 @@ class GflowRunner:
         ffmpeg_path = shutil.which("ffmpeg")
         ffprobe_path = shutil.which("ffprobe")
         ytdlp_path = shutil.which("yt-dlp")
+        if not ytdlp_path:
+            venv_ytdlp = Path(sys.executable).parent / "yt-dlp"
+            if venv_ytdlp.is_file():
+                ytdlp_path = str(venv_ytdlp)
+        ytdlp_spec = importlib.util.find_spec("yt_dlp") if not ytdlp_path else None
+        ytdlp_installed = bool(ytdlp_path) or ytdlp_spec is not None
+        if not ytdlp_path and ytdlp_spec is not None:
+            ytdlp_path = "python -m yt_dlp"
 
         status: dict[str, Any] = {
             "profile": profile,
@@ -950,7 +972,7 @@ class GflowRunner:
             },
             "ffmpeg": {"installed": bool(ffmpeg_path), "path": ffmpeg_path},
             "ffprobe": {"installed": bool(ffprobe_path), "path": ffprobe_path},
-            "yt_dlp": {"installed": bool(ytdlp_path), "path": ytdlp_path},
+            "yt_dlp": {"installed": ytdlp_installed, "path": ytdlp_path},
             "ready": False,
         }
 
@@ -968,7 +990,7 @@ class GflowRunner:
                     [self.gflow_bin, "auth", "status", "--profile", profile],
                     profile=profile,
                 )
-                auth_text = (auth.stdout or "").strip()
+                auth_text = f"{auth.stdout or ''}\n{auth.stderr or ''}".strip()
                 status["gflow"]["authenticated"] = not _is_auth_error(auth_text)
             except GflowError as exc:
                 status["gflow"]["authenticated"] = False
@@ -1009,6 +1031,16 @@ class GflowRunner:
                 status["agy"]["error"] = str(exc)
 
         status["ready"] = bool(
-            ffmpeg_path and (self.demo_mode or (gflow_path and agy_path))
+            ffmpeg_path
+            and ffprobe_path
+            and (
+                self.demo_mode
+                or (
+                    gflow_path
+                    and status["gflow"]["authenticated"]
+                    and agy_path
+                    and ytdlp_installed
+                )
+            )
         )
         return status

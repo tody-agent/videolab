@@ -86,7 +86,12 @@ def _extract_frame(ffmpeg: str, video_path: Path, timestamp: float, out_png: Pat
         "1",
         str(out_png),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"ffmpeg frame extraction timed out after 30s for {video_path}"
+        ) from exc
     return proc.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 0
 
 
@@ -162,7 +167,12 @@ def extract_scenes_ffmpeg(
         "null",
         "-",
     ]
-    proc = subprocess.run(scdet_cmd, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(scdet_cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"ffmpeg scdet scene detection timed out after 120s for {src}"
+        ) from exc
     stderr = proc.stderr or ""
     detected_cuts = [float(m.group(1)) for m in _SCDET_TIME_RE.finditer(stderr)]
     scene_times = _sample_timestamps_for_sheet(detected_cuts, duration_sec, max_tiles=6)
@@ -384,8 +394,19 @@ def _normalize_beats(
         for idx, item in enumerate(raw_items):
             if not isinstance(item, dict):
                 continue
-            start = float(item.get("start_sec") or 0.0)
-            end = float(item.get("end_sec") or start)
+            try:
+                start = float(item.get("start_sec") or 0.0)
+            except (TypeError, ValueError):
+                start = 0.0
+            if not math.isfinite(start) or start < 0.0:
+                start = 0.0
+            raw_end = item.get("end_sec")
+            try:
+                end = float(raw_end) if raw_end is not None else start
+            except (TypeError, ValueError):
+                end = start
+            if not math.isfinite(end) or end < start:
+                end = start
             label = str(item.get("window_label") or f"{start:.0f}–{end:.0f}s").strip()
             beats.append(
                 NarrativeBeat(

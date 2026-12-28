@@ -58,9 +58,23 @@ def _to_int_list(value: Any) -> list[int]:
         return []
     result: list[int] = []
     for item in value:
-        try:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            idx = item
+        elif isinstance(item, float):
+            if not item.is_integer():
+                continue
             idx = int(item)
-        except (TypeError, ValueError):
+        elif isinstance(item, str):
+            stripped = item.strip()
+            if not stripped:
+                continue
+            try:
+                idx = int(stripped)
+            except ValueError:
+                continue
+        else:
             continue
         if idx >= 0 and idx not in result:
             result.append(idx)

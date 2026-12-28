@@ -1009,10 +1009,19 @@ class PipelineOrchestrator:
 
         async def _assemble() -> dict[str, Any]:
             current_shots = self.db.get_shots(run_id)
+            clip_paths: list[Path] = []
+            tts_paths: list[Path] = []
+            for s in current_shots:
+                if not s.clip_path or not Path(s.clip_path).is_file():
+                    raise RuntimeError(f"Thiếu file clip cho Cảnh {s.shot_index + 1}.")
+                if not s.tts_path or not Path(s.tts_path).is_file():
+                    raise RuntimeError(f"Thiếu file giọng đọc cho Cảnh {s.shot_index + 1}.")
+                clip_paths.append(Path(s.clip_path))
+                tts_paths.append(Path(s.tts_path))
             return await asyncio.to_thread(
                 assembler.assemble_final_video,
-                [Path(s.clip_path) for s in current_shots],  # type: ignore[arg-type]
-                [Path(s.tts_path) for s in current_shots],  # type: ignore[arg-type]
+                clip_paths,
+                tts_paths,
                 [s.script_vi for s in current_shots],
                 final_mp4,
                 final_srt,
@@ -1385,8 +1394,13 @@ class PipelineOrchestrator:
             )
             qa_rules = self.db.list_qa_rules(category=prod_lock.category, enabled_only=True, limit=5)
 
-            if image_prompt_en is not None and image_prompt_en.strip():
-                eff_prompt = image_prompt_en.strip()
+            bg_changed = new_bg != (target.background_vi or "").strip()
+            prompt_override = image_prompt_en.strip() if image_prompt_en is not None else ""
+            use_override = bool(prompt_override) and not (
+                bg_changed and prompt_override == (target.image_prompt_en or "").strip()
+            )
+            if use_override:
+                eff_prompt = prompt_override
             else:
                 eff_prompt = prompt_compiler.compile_nano3_prompt(
                     shot=draft,
@@ -1405,6 +1419,18 @@ class PipelineOrchestrator:
                 and bool(run.output_mp4)
                 and run.status in {"completed", "completed_with_warnings", "policy_blocked"}
             )
+            if is_step4_rebuild:
+                for s in shots:
+                    if s.shot_index == shot_index:
+                        continue
+                    if not s.clip_path or not Path(s.clip_path).is_file():
+                        raise RunStateError(
+                            f"Thiếu file clip của Cảnh {s.shot_index + 1}, không thể dựng lại video cuối."
+                        )
+                    if not s.tts_path or not Path(s.tts_path).is_file():
+                        raise RunStateError(
+                            f"Thiếu file giọng đọc của Cảnh {s.shot_index + 1}, không thể dựng lại video cuối."
+                        )
 
             if is_step4_rebuild:
                 with tempfile.TemporaryDirectory(prefix=f"regen_{shot_index}_", dir=str(run_dir)) as tmp:
@@ -1479,14 +1505,19 @@ class PipelineOrchestrator:
                     )
 
                     # Build staged shot lists without touching persisted DB rows yet.
-                    asm_clips = [
-                        staged_clip if s.shot_index == shot_index else Path(s.clip_path)  # type: ignore[arg-type]
-                        for s in shots
-                    ]
-                    asm_tts = [
-                        use_tts_for_asm if s.shot_index == shot_index else Path(s.tts_path)  # type: ignore[arg-type]
-                        for s in shots
-                    ]
+                    asm_clips: list[Path] = []
+                    asm_tts: list[Path] = []
+                    for s in shots:
+                        if s.shot_index == shot_index:
+                            asm_clips.append(staged_clip)
+                            asm_tts.append(use_tts_for_asm)
+                        else:
+                            if not s.clip_path or not Path(s.clip_path).is_file():
+                                raise RunStateError(f"Thiếu file clip của Cảnh {s.shot_index + 1}.")
+                            if not s.tts_path or not Path(s.tts_path).is_file():
+                                raise RunStateError(f"Thiếu file giọng đọc của Cảnh {s.shot_index + 1}.")
+                            asm_clips.append(Path(s.clip_path))
+                            asm_tts.append(Path(s.tts_path))
                     asm_scripts = [
                         new_script if s.shot_index == shot_index else s.script_vi
                         for s in shots
@@ -1593,7 +1624,11 @@ class PipelineOrchestrator:
             # At Step 3: promote needs_frame_fix back to paused_step3 once all shots pass QA1.
             refreshed_shots = self.db.get_shots(run_id)
             if run.status == "needs_frame_fix" and all(
-                s.qa1_result and s.qa1_result.passed for s in refreshed_shots
+                s.qa1_result
+                and s.qa1_result.passed
+                and s.frame_path
+                and Path(s.frame_path).is_file()
+                for s in refreshed_shots
             ):
                 updated_run = self._update_and_emit(
                     run_id,
