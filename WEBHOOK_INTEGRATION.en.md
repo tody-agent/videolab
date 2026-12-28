@@ -226,6 +226,8 @@ http_headers = { "Authorization" = "Bearer YOUR_API_KEY" }
 
 If the server listens on an address other than `127.0.0.1` (local network), append `"--allow-http"` to `args`.
 
+> **Security warning:** Do not use `--allow-http` over public Wi-Fi or untrusted networks. Over plaintext HTTP on a LAN, `X-API-Key` / `Authorization: Bearer` headers and unauthenticated `/api/files/{filename}` downloads traverse the network in cleartext. Prefer keeping `127.0.0.1` with a TLS reverse proxy, SSH tunnel, or Tailscale for remote access, and avoid logging or sharing URLs containing `?key=`.
+
 ### The nine tools
 
 | Tool | What it does | REST equivalent |
@@ -343,6 +345,9 @@ returns the tool list with parameter schemas.
   loopback *network* address and nothing can connect to it. For access over the
   internet you still need your own tunnel/reverse proxy. For LAN access, also allow
   the port through the OS firewall.
+  **Security note:** binding `0.0.0.0` or a LAN IP serves plaintext HTTP (no TLS), exposing
+  `X-API-Key` / `Bearer` tokens and unauthenticated `GET /api/files/{filename}` downloads on
+  untrusted networks. Prefer keeping `127.0.0.1` behind a TLS reverse proxy, SSH tunnel, or Tailscale.
 - **Default port:** `8765` (configurable in the Webhook tab).
 - **You must start the server.** Open the app → **Webhook** tab → **Start**. The
   tab also shows the **API key**, lets you change the host / port / regenerate the
@@ -416,6 +421,8 @@ X-API-Key: <your-api-key>
 
 CORS is enabled (`Access-Control-Allow-Origin: *`), and `OPTIONS` preflight is
 handled, so browser-based clients work.
+
+> **Security note:** Do not embed the API key in public browser-side code, and avoid logging or sharing URLs containing `?key=...` (such as `/mcp/setup?key=...` or `/api/setup?key=...`). In addition, `GET /api/files/{filename}` is unauthenticated — keep the server on `127.0.0.1` or a trusted LAN with access controls.
 
 ---
 
@@ -2231,11 +2238,13 @@ curl http://127.0.0.1:8765/api/tasks -H "X-API-Key: YOUR_API_KEY"
 ### 10.2 Python (submit → poll → download)
 
 ```python
-import base64, time, requests
+import base64, os, time, requests
+from urllib.parse import urlparse
 
 BASE = "http://127.0.0.1:8765"
 KEY  = "YOUR_API_KEY"
 H    = {"X-API-Key": KEY, "Content-Type": "application/json"}
+ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm"}
 
 def b64(path):
     ext = "png" if path.lower().endswith(".png") else "jpeg"
@@ -2266,10 +2275,18 @@ urls = generate("image", {
     "upscale": ["2K"],
 })
 
-# Download
+# Download (verify same origin as BASE and allowlist file extension)
+base_p = urlparse(BASE)
 for i, u in enumerate(urls):
+    p = urlparse(u)
+    if (p.scheme, p.netloc) != (base_p.scheme, base_p.netloc):
+        raise ValueError(f"Unexpected download origin: {u}")
+    ext = os.path.splitext(p.path)[1].lower()
+    if ext not in ALLOWED_EXTS:
+        ext = ".bin"
     data = requests.get(u, timeout=120).content   # /api/files needs no key
-    open(f"out_{i}{u[u.rfind('.'):]}" if '.' in u else f"out_{i}.bin", "wb").write(data)
+    with open(f"out_{i}{ext}", "wb") as f:
+        f.write(data)
 
 # Image-to-Image via Grok
 grok_urls = generate("grok", {
@@ -2348,10 +2365,17 @@ while ($true) {
   if (((Get-Date) - $t0).TotalSeconds -gt $Timeout) { throw "task $($job.task_id) not finished after $Timeout s" }
 }
 New-Item -ItemType Directory -Force $Out | Out-Null
+$baseUri = [uri]$Base
+$safeName = [System.IO.Path]::GetFileName($Name)
 $i = 0
 foreach ($u in @($s.results)) {
-  $i++; $ext = [System.IO.Path]::GetExtension(([uri]$u).AbsolutePath)
-  $file = Join-Path $Out ($(if (@($s.results).Count -gt 1) { "${Name}_$i" } else { $Name }) + $ext)
+  $fileUri = [uri]$u
+  if ($fileUri.Scheme -ne $baseUri.Scheme -or $fileUri.Authority -ne $baseUri.Authority) {
+    throw "Unexpected download origin: $u"
+  }
+  $i++; $ext = [System.IO.Path]::GetExtension($fileUri.AbsolutePath).ToLowerInvariant()
+  if ($ext -notmatch '^\.(png|jpe?g|webp|gif|mp4|webm)$') { $ext = ".bin" }
+  $file = Join-Path $Out ($(if (@($s.results).Count -gt 1) { "${safeName}_$i" } else { $safeName }) + $ext)
   Invoke-WebRequest -Uri $u -OutFile $file -UseBasicParsing -TimeoutSec 600      # /api/files needs no key
   Write-Host "saved $file"
 }
