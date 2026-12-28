@@ -1,0 +1,786 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import App from '../App';
+import { subscribeRunEvents } from '../api/client';
+import { RecentRunsPopover } from '../components/RecentRunsPopover';
+import { ShotEditorDialog } from '../components/ShotEditorDialog';
+import { Step4AuditExport } from '../components/Step4AuditExport';
+import type {
+  AppSettings,
+  CharacterProfile,
+  PreflightResult,
+  QaFixRule,
+  RunDetail,
+  RunSummary,
+  ShotSpec,
+  TrendFormula,
+} from '../types';
+
+const mockCharacters: CharacterProfile[] = [
+  {
+    id: 'char_linh',
+    name: 'Linh',
+    face_path: '/tmp/linh.png',
+    body_path: null,
+    face_url: '/api/characters/char_linh/media/face',
+    body_url: null,
+    voice_id: 'vi-VN-HoaiMyNeural',
+    notes: 'Review mỹ phẩm gần gũi',
+    source: 'local',
+    created_at: '2026-12-28T00:00:00Z',
+  },
+  {
+    id: 'char_nora',
+    name: 'Nora',
+    face_path: '/tmp/nora.png',
+    body_path: null,
+    face_url: '/api/characters/char_nora/media/face',
+    body_url: null,
+    voice_id: 'vi-VN-HoaiMyNeural',
+    notes: 'Gia dụng Japandi',
+    source: 'local',
+    created_at: '2026-12-28T00:00:00Z',
+  },
+];
+
+const mockFormulas: TrendFormula[] = [
+  {
+    id: 'frm_serum_01',
+    source_url: 'https://www.tiktok.com/@beauty/video/111',
+    category: 'Mỹ phẩm',
+    title: 'Hook 0.6s cận chai serum',
+    hook_pattern: 'Đưa sản phẩm sát ống kính trong 0.6s',
+    pacing_sec_per_cut: 1.9,
+    beat_map: [
+      {
+        window_label: '0–3s',
+        start_sec: 0,
+        end_sec: 3,
+        role: 'hook',
+        summary_vi: 'Cầm thẳng chai serum mở đầu',
+        camera_note: 'Cận cảnh POV',
+      },
+    ],
+    lessons: [
+      {
+        title: 'Hook trực diện 0.6s',
+        category: 'Hook',
+        insight_vi: 'Bỏ câu chào giúp giữ chân tốt hơn.',
+        takeaway_vi: 'Vào thẳng sản phẩm ở khung đầu.',
+      },
+    ],
+    why_it_works: 'Chạm đúng nỗi đau da xỉn màu và cho thấy kết cấu thật.',
+    source_language: 'vi',
+    duration_sec: 18,
+    win_score: 7,
+    usage_count: 3,
+    qa_pass_first_try_count: 2,
+    created_at: '2026-12-28T00:00:00Z',
+  },
+];
+
+const mockRules: QaFixRule[] = [
+  {
+    id: 'rule_01',
+    category: 'Mỹ phẩm',
+    failure_type: 'scale',
+    rule_en: 'Keep bottle height at 0.55x adult palm height.',
+    source_note: 'Tự học từ lượt Demo Cảnh 3',
+    enabled: true,
+    hit_count: 2,
+    created_at: '2026-12-28T00:00:00Z',
+  },
+];
+
+const mockSettings: AppSettings = {
+  profiles: ['default'],
+  default_profile: 'default',
+  default_video_model: 'omni-1.2',
+  agy_model: '',
+  default_voice_id: 'vi-VN-HoaiMyNeural',
+  bgm_enabled: false,
+  bgm_filename: null,
+  bgm_volume: 0.14,
+  use_chrome_cookies: false,
+  default_run_mode: 'auto',
+};
+
+const mockPreflight: PreflightResult = {
+  profile: 'default',
+  demo_mode: false,
+  ready: true,
+  gflow: { installed: true, path: '/usr/local/bin/gflow', authenticated: true, credits: { balance: 1240 }, doctor: 'ok', error: null },
+  agy: { installed: true, path: '/usr/local/bin/agy', version: '1.0.0', error: null },
+  ffmpeg: { installed: true, path: '/usr/bin/ffmpeg' },
+  ffprobe: { installed: true, path: '/usr/bin/ffprobe' },
+  yt_dlp: { installed: true, path: '/usr/bin/yt-dlp' },
+  edge_tts: { installed: true },
+  rea_video: { installed: false, path: null },
+  settings: mockSettings,
+};
+
+const mockRecentRuns: RunSummary[] = [
+  {
+    id: 'run_active_1',
+    source_url: 'https://www.tiktok.com/@shop/video/101',
+    status: 'running',
+    step: 2,
+    run_mode: 'demo',
+    video_model: 'omni-1.2',
+    product_name: 'Serum Vitamin C',
+    category: 'Mỹ phẩm',
+    active: true,
+    interrupted: false,
+    exported: false,
+    win_score_awarded: 0,
+    qa_status: 'pending',
+    progress_message: 'Đang dựng frame...',
+    error: null,
+    output_mp4_url: null,
+    thumbnail_url: null,
+    created_at: '2026-12-28T01:00:00Z',
+    updated_at: '2026-12-28T01:01:00Z',
+  },
+  {
+    id: 'run_interrupted_1',
+    source_url: 'https://www.tiktok.com/@shop/video/102',
+    status: 'failed',
+    step: 3,
+    run_mode: 'auto',
+    video_model: 'omni-1.2',
+    product_name: 'Nồi chiên mini',
+    category: 'Gia dụng',
+    active: false,
+    interrupted: true,
+    exported: false,
+    win_score_awarded: 0,
+    qa_status: 'pending',
+    progress_message: 'Bị gián đoạn',
+    error: 'interrupted: server restarted',
+    output_mp4_url: null,
+    thumbnail_url: null,
+    created_at: '2026-12-28T00:30:00Z',
+    updated_at: '2026-12-28T00:35:00Z',
+  },
+];
+
+function makeShot(index: number): ShotSpec {
+  return {
+    id: `shot_${index}`,
+    run_id: 'run_demo_1',
+    shot_index: index,
+    duration_sec: 4.5,
+    estimated_duration_sec: 4.5,
+    beat_role: index === 0 ? 'hook' : 'demo',
+    camera_angle: 'POV tay cầm',
+    label_visible: true,
+    script_vi: `Lời thoại cảnh ${index + 1}`,
+    background_vi: 'Bàn gỗ nắng sáng',
+    image_prompt_en: 'Reference binding block for nano3',
+    motion_prompt_en: 'Subtle handheld push-in',
+    resolution: '2K',
+    frame_path: `/tmp/shot_${index}.png`,
+    frame_url: `/api/runs/run_demo_1/media/frames/shot_${index}.png`,
+    clip_path: `/tmp/shot_${index}.mp4`,
+    clip_url: `/api/runs/run_demo_1/media/clips/shot_${index}.mp4`,
+    tts_path: `/tmp/shot_${index}.mp3`,
+    tts_url: `/api/runs/run_demo_1/media/tts/shot_${index}.mp3`,
+    qa1_result: {
+      passed: true,
+      product_identity: 96,
+      label_visible: true,
+      label_text_legibility: 92,
+      scale_accuracy: 95,
+      anatomy_and_artifacts: true,
+      policy_visual_clean: true,
+      failure_type: '',
+      notes_vi: 'Đạt chuẩn',
+      patch_instruction: '',
+    },
+    qa1_retries: index === 2 ? 1 : 0,
+    qa2_status: 'passed',
+    qa2_retries: 0,
+    status: 'ready',
+  };
+}
+
+function makeRunDetail(overrides: Partial<RunDetail> = {}): RunDetail {
+  return {
+    id: 'run_demo_1',
+    source_url: 'https://www.tiktok.com/@beauty/video/745291038472',
+    source_video_path: null,
+    source_duration_sec: 18,
+    source_language: 'vi',
+    contact_sheet_path: null,
+    contact_sheet_url: null,
+    source_video_url: null,
+    pinned_formula_id: null,
+    learned_formula_id: 'frm_serum_01',
+    character_mode: 'auto_pov',
+    character_id: null,
+    custom_product_photos: [],
+    custom_product_note: '',
+    extra_note: '',
+    profile_name: 'default',
+    flow_project_id: 'proj_1',
+    status: 'completed',
+    step: 4,
+    pause_at_step3: false,
+    run_mode: 'demo',
+    video_model: 'omni-1.2',
+    output_mp4: '/tmp/final.mp4',
+    output_mp4_url: '/api/runs/run_demo_1/media/output/final.mp4',
+    output_srt: '/tmp/final.srt',
+    output_srt_url: '/api/runs/run_demo_1/media/output/final.srt',
+    output_ass: '/tmp/final.ass',
+    output_ass_url: '/api/runs/run_demo_1/media/output/final.ass',
+    bundle_zip_url: '/api/runs/run_demo_1/bundle.zip',
+    product_lock: {
+      category: 'Mỹ phẩm',
+      product_name: 'Serum Vitamin C 15%',
+      reference_images: ['/tmp/ref1.png'],
+      reference_image_urls: ['/api/runs/run_demo_1/media/product_refs/ref1.png'],
+      exact_label_text: ['VITAMIN C', '15% SERUM'],
+      geometry: 'Chai thủy tinh trụ tròn',
+      colors_materials: 'Nâu hổ phách, nắp đen mờ',
+      estimated_dimensions_cm: { height: 9.5, width: 3.2, depth: 3.2 },
+      scale_anchors: { hand_height_ratio: 0.55, prop_comparison: '2/3 lon 330ml' },
+      immutable_invariants: ['Giữ nguyên chữ nhãn'],
+      source_origin: 'source_video',
+    },
+    lessons: mockFormulas[0].lessons,
+    narrative_beats: mockFormulas[0].beat_map,
+    qa_status: 'passed',
+    qa2_result: {
+      passed: true,
+      temporal_product_consistency: true,
+      audio_policy_clean: true,
+      watermark_free: true,
+      visual_flow_and_pacing: true,
+      retry_route: 'none',
+      hard_blocked: false,
+      has_soft_warnings: false,
+      flagged_shot_indices: [],
+      issues_vi: [],
+      summary_vi: 'Đạt chuẩn 4/4 hạng mục.',
+    },
+    progress_message: 'Hoàn tất',
+    exported: false,
+    win_score_awarded: 0,
+    error: null,
+    created_at: '2026-12-28T01:00:00Z',
+    updated_at: '2026-12-28T01:02:00Z',
+    shots: [makeShot(0), makeShot(1), makeShot(2), makeShot(3)],
+    active: false,
+    interrupted: false,
+    pinned_formula: null,
+    learned_formula: mockFormulas[0],
+    formula: mockFormulas[0],
+    events: [],
+    ...overrides,
+  };
+}
+
+function mockFetchImplementation(customHandler?: (url: string, init?: RequestInit) => Response | Promise<Response> | null) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (customHandler) {
+      const handled = await customHandler(url, init);
+      if (handled) return handled;
+    }
+    if (url.startsWith('/api/characters')) {
+      return new Response(JSON.stringify(mockCharacters), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.startsWith('/api/library/formulas')) {
+      return new Response(JSON.stringify(mockFormulas), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.startsWith('/api/library/qa-rules')) {
+      return new Response(JSON.stringify(mockRules), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.startsWith('/api/preflight')) {
+      return new Response(JSON.stringify(mockPreflight), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.startsWith('/api/settings')) {
+      return new Response(JSON.stringify(mockSettings), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.startsWith('/api/runs?')) {
+      return new Response(JSON.stringify(mockRecentRuns), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  });
+}
+
+describe('VideoLab Cupertino 4-Step Studio', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('renders 4-item sidebar and 4-step segmented bar', async () => {
+    vi.stubGlobal('fetch', mockFetchImplementation());
+    render(<App />);
+
+    const nav = screen.getByRole('navigation', { name: /danh mục chức năng/i });
+    expect(within(nav).getByRole('button', { name: /Tạo Video Affiliate/i })).toBeInTheDocument();
+    expect(within(nav).getByRole('button', { name: /Kho Nhân Vật/i })).toBeInTheDocument();
+    expect(within(nav).getByRole('button', { name: /Kho Xu Hướng/i })).toBeInTheDocument();
+    expect(within(nav).getByRole('button', { name: /Kết nối & Tín dụng/i })).toBeInTheDocument();
+
+    const tablist = screen.getByRole('tablist', { name: /4 bước/i });
+    expect(within(tablist).getByRole('tab', { name: /1\.\s*Nhập link/i })).toBeInTheDocument();
+    expect(within(tablist).getByRole('tab', { name: /2\.\s*Học & Kịch bản/i })).toBeInTheDocument();
+    expect(within(tablist).getByRole('tab', { name: /3\.\s*Bảng cảnh/i })).toBeInTheDocument();
+    expect(within(tablist).getByRole('tab', { name: /4\.\s*Kiểm duyệt & Xuất/i })).toBeInTheDocument();
+
+    expect(await screen.findByText(/gflow · Sẵn sàng/i)).toBeInTheDocument();
+  });
+
+  it('supports Step 1 progressive controls and default 1-link JSON submit', async () => {
+    const capturedCalls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchMock = mockFetchImplementation((url, init) => {
+      if (url === '/api/runs' && init?.method === 'POST') {
+        capturedCalls.push({ url, init });
+        return new Response(
+          JSON.stringify(makeRunDetail({ step: 2, status: 'running', active: true })),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return null;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    render(<App />);
+
+    const select = await screen.findByLabelText(/Nhân vật/i);
+    await waitFor(() => {
+      expect(within(select).getByRole('option', { name: /Linh/i })).toBeInTheDocument();
+    });
+    expect(within(select).getByRole('option', { name: /Tự động \(Tay cầm \/ POV\)/i })).toBeInTheDocument();
+    expect(within(select).getByRole('option', { name: /Tự sinh gương mặt AI mới/i })).toBeInTheDocument();
+    expect(within(select).getByRole('option', { name: /Nora/i })).toBeInTheDocument();
+
+    // Product highlight input is hidden until custom photo is attached
+    expect(screen.queryByLabelText(/Tên \/ Điểm nổi bật SP/i)).not.toBeInTheDocument();
+
+    const urlInput = screen.getByLabelText(/Đường dẫn video TikTok mẫu/i);
+    await user.type(urlInput, 'https://www.tiktok.com/@beauty/video/745291038472');
+    await user.click(screen.getByRole('button', { name: /Tạo video ngay/i }));
+
+    await waitFor(() => {
+      expect(capturedCalls).toHaveLength(1);
+    });
+    const reqInit = capturedCalls[0].init!;
+    expect((reqInit.headers as Record<string, string>)['Content-Type']).toBe('application/json');
+    const body = JSON.parse(String(reqInit.body));
+    expect(body.source_url).toBe('https://www.tiktok.com/@beauty/video/745291038472');
+    expect(body.character_mode).toBe('auto_pov');
+    expect(body.custom_product_photos).toEqual([]);
+
+    // Attaching a custom product photo reveals Tên / Điểm nổi bật SP
+    await user.click(screen.getByRole('tab', { name: /1\.\s*Nhập link/i }));
+    const photoInput = screen.getByLabelText(/Tải ảnh sản phẩm/i);
+    const file = new File(['png-bytes'], 'product.png', { type: 'image/png' });
+    await user.upload(photoInput, file);
+    expect(await screen.findByLabelText(/Tên \/ Điểm nổi bật SP/i)).toBeInTheDocument();
+  });
+
+  it('pins a formula from Kho Xu Hướng and sends pinned_formula_id on Step 1 submit', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      mockFetchImplementation((url, init) => {
+        if (url === '/api/runs' && init?.method === 'POST') {
+          capturedBodies.push(JSON.parse(String(init.body)));
+          return new Response(
+            JSON.stringify(makeRunDetail({ step: 2, status: 'running', pinned_formula_id: 'frm_serum_01' })),
+            { status: 201, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return null;
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const nav = screen.getByRole('navigation', { name: /danh mục chức năng/i });
+    await user.click(within(nav).getByRole('button', { name: /Kho Xu Hướng/i }));
+
+    const applyBtn = await screen.findByRole('button', { name: /Áp dụng vào Bước 1/i });
+    await user.click(applyBtn);
+
+    // Navigates back to Step 1 with pinned chip displayed
+    expect(await screen.findByText(/Hook 0\.6s cận chai serum/i)).toBeInTheDocument();
+
+    const urlInput = screen.getByLabelText(/Đường dẫn video TikTok mẫu/i);
+    await user.type(urlInput, 'https://www.tiktok.com/@beauty/video/9999');
+    await user.click(screen.getByRole('button', { name: /Tạo video ngay/i }));
+
+    await waitFor(() => {
+      expect(capturedBodies).toHaveLength(1);
+    });
+    expect(capturedBodies[0].pinned_formula_id).toBe('frm_serum_01');
+  });
+
+  it('uses native <dialog closedby="any"> without role="dialog" or aria-modal and submits 0-based shot_index', async () => {
+    const onRegenerate = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+    const showModalSpy = vi.spyOn(HTMLDialogElement.prototype, 'showModal');
+    const shot = makeShot(2); // 0-based index 2 -> human label "Cảnh 3"
+
+    const user = userEvent.setup();
+    const { container } = render(
+      <ShotEditorDialog
+        shot={shot}
+        busy={false}
+        onClose={onClose}
+        onRegenerate={onRegenerate}
+      />,
+    );
+
+    const dialog = container.querySelector('dialog');
+    expect(dialog).not.toBeNull();
+    expect(dialog).toHaveAttribute('closedby', 'any');
+    expect(dialog).not.toHaveAttribute('role');
+    expect(dialog).not.toHaveAttribute('aria-modal');
+    expect(showModalSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Chỉnh sửa Cảnh 3/i)).toBeInTheDocument();
+
+    const scriptBox = screen.getByLabelText(/Lời thoại/i);
+    await user.clear(scriptBox);
+    await user.type(scriptBox, 'Lời thoại mới cho cảnh 3');
+    await user.click(screen.getByRole('button', { name: /Tạo lại cảnh này/i }));
+
+    await waitFor(() => {
+      expect(onRegenerate).toHaveBeenCalledWith(2, expect.objectContaining({
+        script_vi: 'Lời thoại mới cho cảnh 3',
+      }));
+    });
+  });
+
+  it('hard-disables MP4 & ZIP export on policy_blocked and gates soft warnings behind checkbox', async () => {
+    const onExport = vi.fn().mockResolvedValue(undefined);
+    const blockedRun = makeRunDetail({
+      status: 'policy_blocked',
+      bundle_zip_url: null,
+      qa2_result: {
+        passed: false,
+        temporal_product_consistency: true,
+        audio_policy_clean: false,
+        watermark_free: true,
+        visual_flow_and_pacing: true,
+        retry_route: 'audio_policy',
+        hard_blocked: true,
+        has_soft_warnings: false,
+        flagged_shot_indices: [1],
+        issues_vi: ['Phát hiện từ cam kết tuyệt đối 100%'],
+        summary_vi: 'Chặn cứng do vi phạm chính sách thoại.',
+      },
+    });
+
+    const { rerender } = render(
+      <Step4AuditExport
+        run={blockedRun}
+        exporting={false}
+        exportResult={null}
+        onExport={onExport}
+        onJumpToShot={vi.fn()}
+      />,
+    );
+
+    const mp4Btn = screen.getByRole('button', { name: /Xuất video hoàn chỉnh \(\.mp4\)/i });
+    expect(mp4Btn).toBeDisabled();
+    const zipBtn = screen.queryByRole('link', { name: /Tải gói clip/i });
+    expect(zipBtn).toBeNull();
+
+    const warningRun = makeRunDetail({
+      status: 'completed_with_warnings',
+      qa2_result: {
+        passed: false,
+        temporal_product_consistency: false,
+        audio_policy_clean: true,
+        watermark_free: true,
+        visual_flow_and_pacing: true,
+        retry_route: 'motion_morph',
+        hard_blocked: false,
+        has_soft_warnings: true,
+        flagged_shot_indices: [2],
+        issues_vi: ['Hơi rung nhẹ ở cảnh 3'],
+        summary_vi: 'Còn cảnh báo mềm chuyển động.',
+      },
+    });
+
+    const user = userEvent.setup();
+    rerender(
+      <Step4AuditExport
+        run={warningRun}
+        exporting={false}
+        exportResult={null}
+        onExport={onExport}
+        onJumpToShot={vi.fn()}
+      />,
+    );
+
+    const warningMp4Btn = screen.getByRole('button', { name: /Xuất video hoàn chỉnh \(\.mp4\)/i });
+    expect(warningMp4Btn).toBeDisabled();
+
+    const checkbox = screen.getByRole('checkbox', {
+      name: /Tôi hiểu cảnh báo và vẫn muốn xuất \(\+0 win_score\)/i,
+    });
+    await user.click(checkbox);
+    expect(warningMp4Btn).toBeEnabled();
+    await user.click(warningMp4Btn);
+    expect(onExport).toHaveBeenCalledWith(true);
+  });
+
+  it('distinguishes running vs interrupted runs in RecentRunsPopover', async () => {
+    vi.stubGlobal('fetch', mockFetchImplementation());
+    const user = userEvent.setup();
+    render(<App />);
+
+    const trigger = screen.getByRole('button', { name: /Gần đây/i });
+    await user.click(trigger);
+
+    expect(await screen.findByText('Serum Vitamin C')).toBeInTheDocument();
+    expect(screen.getByText('Đang chạy')).toBeInTheDocument();
+    expect(screen.getByText('Nồi chiên mini')).toBeInTheDocument();
+    expect(screen.getByText(/Gián đoạn/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Tiếp tục/i })).toBeInTheDocument();
+  });
+
+  it('does not double-count win_score after export refresh sets exported=true', () => {
+    const exportedRun = makeRunDetail({
+      status: 'completed',
+      exported: true,
+      win_score_awarded: 3,
+    });
+    render(
+      <Step4AuditExport
+        run={exportedRun}
+        exporting={false}
+        exportResult={{
+          download_url: '/api/runs/run_demo_1/media/output/final.mp4',
+          filename: 'videolab-run_demo_1.mp4',
+          win_score_delta: 2,
+          warning_confirmed: false,
+          exported: true,
+          bundle_zip_url: '/api/runs/run_demo_1/bundle.zip',
+        }}
+        onExport={vi.fn()}
+        onJumpToShot={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('win_score +3')).toBeInTheDocument();
+    expect(screen.queryByText('win_score +5')).not.toBeInTheDocument();
+  });
+
+  it('shows Chờ duyệt B3 and Cần sửa cảnh over interrupted and hides Tiếp tục on needs_frame_fix', async () => {
+    const mixedRuns: RunSummary[] = [
+      {
+        ...mockRecentRuns[1],
+        id: 'run_paused_1',
+        product_name: 'Son dưỡng môi',
+        status: 'paused_step3',
+        interrupted: true,
+        active: false,
+      },
+      {
+        ...mockRecentRuns[1],
+        id: 'run_fix_1',
+        product_name: 'Bình giữ nhiệt',
+        status: 'needs_frame_fix',
+        interrupted: true,
+        active: false,
+      },
+    ];
+    const user = userEvent.setup();
+    render(
+      <RecentRunsPopover
+        runs={mixedRuns}
+        onRefresh={vi.fn()}
+        onOpenRun={vi.fn()}
+        onResumeRun={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /Gần đây/i }));
+    expect(screen.getByText('Chờ duyệt B3')).toBeInTheDocument();
+    expect(screen.getByText('Cần sửa cảnh')).toBeInTheDocument();
+    expect(screen.queryByText('Gián đoạn')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Tiếp tục/i })).not.toBeInTheDocument();
+  });
+
+  it('closes EventSource immediately on paused_step3 and needs_frame_fix events', () => {
+    const instances: FakeES[] = [];
+    class FakeES {
+      url: string;
+      closed = false;
+      listeners = new Map<string, Array<(ev: MessageEvent) => void>>();
+      onerror: ((ev: Event) => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        instances.push(this);
+      }
+      addEventListener(name: string, fn: (ev: MessageEvent) => void) {
+        const list = this.listeners.get(name) ?? [];
+        list.push(fn);
+        this.listeners.set(name, list);
+      }
+      emit(name: string, data: unknown) {
+        const ev = new MessageEvent(name, { data: JSON.stringify(data) });
+        for (const fn of this.listeners.get(name) ?? []) fn(ev);
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+    vi.stubGlobal('EventSource', FakeES);
+    const onPoll = vi.fn();
+
+    const unsub1 = subscribeRunEvents('run_1', vi.fn(), onPoll);
+    instances[0].emit('paused_step3', {
+      seq: 1,
+      type: 'paused_step3',
+      run_id: 'run_1',
+      step: 3,
+      status: 'paused_step3',
+      message: 'Paused',
+      data: {},
+    });
+    expect(instances[0].closed).toBe(true);
+    unsub1();
+
+    const unsub2 = subscribeRunEvents('run_2', vi.fn(), onPoll);
+    instances[1].emit('needs_frame_fix', {
+      seq: 2,
+      type: 'needs_frame_fix',
+      run_id: 'run_2',
+      step: 3,
+      status: 'needs_frame_fix',
+      message: 'Needs fix',
+      data: {},
+    });
+    expect(instances[1].closed).toBe(true);
+    expect(onPoll).not.toHaveBeenCalled();
+    unsub2();
+  });
+
+  it('renders inline <video> with cache-bust src and appends allow_warning=true on warning download/ZIP links', async () => {
+    const warningRun = makeRunDetail({
+      status: 'completed_with_warnings',
+      updated_at: '2026-12-28T05:00:00Z',
+      qa2_result: {
+        passed: false,
+        temporal_product_consistency: false,
+        audio_policy_clean: true,
+        watermark_free: true,
+        visual_flow_and_pacing: true,
+        retry_route: 'motion_morph',
+        hard_blocked: false,
+        has_soft_warnings: true,
+        flagged_shot_indices: [2],
+        issues_vi: ['Hơi rung nhẹ'],
+        summary_vi: 'Còn cảnh báo mềm.',
+      },
+    });
+    const { container } = render(
+      <Step4AuditExport
+        run={warningRun}
+        exporting={false}
+        exportResult={{
+          download_url: '/api/runs/run_demo_1/media/output/final.mp4',
+          filename: 'videolab-run_demo_1.mp4',
+          win_score_delta: 0,
+          warning_confirmed: true,
+          exported: true,
+          bundle_zip_url: '/api/runs/run_demo_1/bundle.zip',
+        }}
+        onExport={vi.fn()}
+        onJumpToShot={vi.fn()}
+      />,
+    );
+
+    const video = container.querySelector('video');
+    expect(video).not.toBeNull();
+    expect(video).toHaveAttribute('controls');
+    expect(video).toHaveAttribute('playsinline');
+    expect(video?.getAttribute('src')).toBe(
+      `/api/runs/run_demo_1/media/output/final.mp4?v=${encodeURIComponent('2026-12-28T05:00:00Z')}`,
+    );
+
+    const mp4Link = screen.getByRole('link', { name: /Tải lại MP4/i });
+    expect(mp4Link.getAttribute('href')).toContain('download=1');
+    expect(mp4Link.getAttribute('href')).toContain('allow_warning=true');
+
+    const zipLink = screen.getByRole('link', { name: /Tải gói clip/i });
+    expect(zipLink.getAttribute('href')).toBe('/api/runs/run_demo_1/bundle.zip?allow_warning=true');
+  });
+
+  it('omits unchanged image_prompt_en on background_vi edits and preserves it on script_vi-only edits', async () => {
+    const user = userEvent.setup();
+    const onRegenerate = vi.fn().mockResolvedValue(undefined);
+    const shot = makeShot(0);
+    // jsdom lacks HTMLDialogElement.showModal/close
+    const origShow = HTMLDialogElement.prototype.showModal;
+    const origClose = HTMLDialogElement.prototype.close;
+    HTMLDialogElement.prototype.showModal = function () {
+      this.setAttribute('open', '');
+    };
+    HTMLDialogElement.prototype.close = function () {
+      this.removeAttribute('open');
+      this.dispatchEvent(new Event('close'));
+    };
+
+    try {
+      const { rerender } = render(
+        <ShotEditorDialog
+          shot={shot}
+          busy={false}
+          onClose={vi.fn()}
+          onRegenerate={onRegenerate}
+        />,
+      );
+
+      const bgInput = await screen.findByDisplayValue('Bàn gỗ nắng sáng');
+      await user.clear(bgInput);
+      await user.type(bgInput, 'Bàn đá cẩm thạch tối giản');
+      await user.click(screen.getByRole('button', { name: /Tạo lại cảnh này/i }));
+
+      await waitFor(() => expect(onRegenerate).toHaveBeenCalledTimes(1));
+      const [idx, bgPayload] = onRegenerate.mock.calls[0];
+      expect(idx).toBe(0);
+      expect(bgPayload.background_vi).toBe('Bàn đá cẩm thạch tối giản');
+      expect('image_prompt_en' in bgPayload).toBe(false);
+
+      // Re-open with a fresh shot object and edit only script_vi: prompt must be preserved.
+      const shot2 = { ...shot, id: 'shot_0_script_only' };
+      rerender(
+        <ShotEditorDialog
+          shot={shot2}
+          busy={false}
+          onClose={vi.fn()}
+          onRegenerate={onRegenerate}
+        />,
+      );
+      const scriptInput = await screen.findByDisplayValue('Lời thoại cảnh 1');
+      await user.clear(scriptInput);
+      await user.type(scriptInput, 'Lời thoại mới tự nhiên hơn');
+      await user.click(screen.getByRole('button', { name: /Tạo lại cảnh này/i }));
+
+      await waitFor(() => expect(onRegenerate).toHaveBeenCalledTimes(2));
+      const [, scriptPayload] = onRegenerate.mock.calls[1];
+      expect(scriptPayload.script_vi).toBe('Lời thoại mới tự nhiên hơn');
+      expect(scriptPayload.image_prompt_en).toBe(shot2.image_prompt_en);
+    } finally {
+      HTMLDialogElement.prototype.showModal = origShow;
+      HTMLDialogElement.prototype.close = origClose;
+    }
+  });
+});
