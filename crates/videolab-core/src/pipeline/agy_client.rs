@@ -23,7 +23,7 @@ const AUTH_ERROR_PATTERNS: [&str; 12] = [
     "unauthenticated",
 ];
 
-const ENVELOPE_KEYS: [&str; 18] = [
+const ENVELOPE_KEYS: [&str; 22] = [
     "response",
     "result",
     "text",
@@ -34,6 +34,7 @@ const ENVELOPE_KEYS: [&str; 18] = [
     "session_id",
     "conversation_id",
     "duration_ms",
+    "duration_seconds",
     "usage",
     "stats",
     "type",
@@ -42,9 +43,28 @@ const ENVELOPE_KEYS: [&str; 18] = [
     "is_error",
     "num_turns",
     "total_cost_usd",
+    "structured_output",
+    "json_schema",
+    "error",
+];
+
+const ENVELOPE_META_KEYS: [&str; 12] = [
+    "conversation_id",
+    "session_id",
+    "duration_seconds",
+    "duration_ms",
+    "num_turns",
+    "usage",
+    "stats",
+    "subtype",
+    "total_cost_usd",
+    "is_error",
+    "structured_output",
+    "json_schema",
 ];
 
 const ENVELOPE_TEXT_FIELDS: [&str; 5] = ["response", "result", "output", "content", "text"];
+const CACHE_SCHEMA_VERSION: &[u8] = b"agy_cache_v2\0";
 
 #[derive(Debug, Clone)]
 pub struct AgyError {
@@ -70,6 +90,44 @@ fn try_parse_object(text: &str) -> Option<serde_json::Map<String, serde_json::Va
         Ok(serde_json::Value::Object(map)) => Some(map),
         _ => None,
     }
+}
+
+pub fn is_agy_envelope(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if obj.is_empty() {
+        return false;
+    }
+    let has_text_field = ENVELOPE_TEXT_FIELDS
+        .iter()
+        .any(|k| obj.get(*k).and_then(|v| v.as_str()).is_some());
+    let has_structured = obj
+        .get("structured_output")
+        .and_then(|v| v.as_object())
+        .is_some();
+    let meta_set: HashSet<&str> = ENVELOPE_META_KEYS.into_iter().collect();
+    let env_set: HashSet<&str> = ENVELOPE_KEYS.into_iter().collect();
+    let has_meta = obj.keys().any(|k| meta_set.contains(k.as_str()));
+
+    if obj.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+    }
+    if has_structured && (has_meta || obj.contains_key("status")) {
+        return true;
+    }
+    if has_text_field && has_meta {
+        return true;
+    }
+    if obj.get("status").and_then(|v| v.as_str()).is_some()
+        && (obj.contains_key("error") || has_text_field)
+        && (has_meta || obj.keys().all(|k| k == "error" || env_set.contains(k.as_str())))
+    {
+        return true;
+    }
+    if obj.keys().all(|k| k == "error" || env_set.contains(k.as_str()))
+        && (has_text_field || has_structured)
+    {
+        return true;
+    }
+    false
 }
 
 fn extract_from_text(text: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
@@ -111,6 +169,75 @@ fn extract_from_text(text: &str) -> Option<serde_json::Map<String, serde_json::V
     None
 }
 
+fn unwrap_agy_envelope(
+    direct: serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Map<String, serde_json::Value>, AgyError> {
+    if direct.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+        let msg = ["error", "result", "message", "response"]
+            .iter()
+            .find_map(|k| direct.get(*k).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agy CLI returned is_error=true");
+        let truncated: String = msg.chars().take(400).collect();
+        return Err(AgyError {
+            signed_out: is_auth_error(&truncated),
+            message: truncated,
+        });
+    }
+
+    if is_agy_envelope(&direct) {
+        if let Some(status_val) = direct.get("status").and_then(|v| v.as_str()) {
+            let norm = status_val.trim().to_ascii_uppercase();
+            if !norm.is_empty() && norm != "SUCCESS" && norm != "OK" {
+                let msg = ["error", "result", "message", "response"]
+                    .iter()
+                    .find_map(|k| direct.get(*k).and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("agy CLI returned status={status_val}"));
+                let truncated: String = msg.chars().take(400).collect();
+                return Err(AgyError {
+                    signed_out: is_auth_error(&truncated),
+                    message: truncated,
+                });
+            }
+        }
+
+        if let Some(structured) = direct.get("structured_output").and_then(|v| v.as_object()) {
+            return Ok(structured.clone());
+        }
+
+        let mut first_text = String::new();
+        for field in ENVELOPE_TEXT_FIELDS {
+            if let Some(inner) = direct.get(field).and_then(|v| v.as_str()) {
+                if first_text.is_empty() && !inner.trim().is_empty() {
+                    first_text = inner.trim().to_string();
+                }
+                if let Some(unwrapped) = extract_from_text(inner) {
+                    return Ok(unwrapped);
+                }
+            }
+        }
+
+        let snippet: String = first_text.replace('\n', " ").chars().take(240).collect();
+        return Err(AgyError {
+            signed_out: is_auth_error(&first_text),
+            message: format!(
+                "agy response did not contain a JSON object: {}",
+                if snippet.is_empty() {
+                    "(empty response)"
+                } else {
+                    &snippet
+                }
+            ),
+        });
+    }
+
+    Ok(direct)
+}
+
 pub fn extract_json_object(
     raw: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>, AgyError> {
@@ -122,35 +249,26 @@ pub fn extract_json_object(
         });
     }
 
-    if let Some(direct) = try_parse_object(trimmed) {
-        if direct.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
-            let msg = ["result", "error", "message"]
-                .iter()
-                .find_map(|k| direct.get(*k).and_then(|v| v.as_str()))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("agy CLI returned is_error=true");
-            let truncated: String = msg.chars().take(400).collect();
-            return Err(AgyError {
-                signed_out: is_auth_error(&truncated),
-                message: truncated,
-            });
-        }
-
-        let env_set: HashSet<&str> = ENVELOPE_KEYS.into_iter().collect();
-        if direct.keys().all(|k| env_set.contains(k.as_str())) {
-            for field in ENVELOPE_TEXT_FIELDS {
-                if let Some(inner) = direct.get(field).and_then(|v| v.as_str()) {
-                    if let Some(unwrapped) = extract_from_text(inner) {
-                        return Ok(unwrapped);
-                    }
+    let mut direct = try_parse_object(trimmed);
+    if direct.is_none() {
+        for line in trimmed.lines().rev() {
+            if let Some(cand) = try_parse_object(line.trim()) {
+                if is_agy_envelope(&cand) {
+                    direct = Some(cand);
+                    break;
                 }
             }
         }
-        return Ok(direct);
+    }
+
+    if let Some(obj) = direct {
+        return unwrap_agy_envelope(obj);
     }
 
     if let Some(extracted) = extract_from_text(trimmed) {
+        if is_agy_envelope(&extracted) {
+            return unwrap_agy_envelope(extracted);
+        }
         return Ok(extracted);
     }
 
@@ -244,6 +362,7 @@ impl AgyClient {
 
     fn compute_cache_key(&self, prompt: &str, media: &[(PathBuf, String)]) -> Result<String, AgyError> {
         let mut hasher = Sha1::new();
+        hasher.update(CACHE_SCHEMA_VERSION);
         hasher.update(prompt.as_bytes());
         hasher.update(b"\0");
         hasher.update(self.get_model().as_bytes());
@@ -263,7 +382,11 @@ impl AgyClient {
 
     fn read_cache(cache_file: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
         let raw = fs::read_to_string(cache_file).ok()?;
-        try_parse_object(&raw)
+        let parsed = try_parse_object(&raw)?;
+        if is_agy_envelope(&parsed) {
+            return None;
+        }
+        Some(parsed)
     }
 
     fn write_cache(
@@ -443,5 +566,83 @@ mod tests {
         let err_env = r#"{"is_error":true,"error":"Session unauthorized, please sign in"}"#;
         let err = extract_json_object(err_env).unwrap_err();
         assert!(err.signed_out);
+    }
+
+    #[tokio::test]
+    async fn test_extract_json_unwraps_agy_164_envelope_and_rejects_poisoned_cache() {
+        let real_agy_164 = serde_json::json!({
+            "conversation_id": "055a398f-db14-4c5f-abbb-1bf03f8120a7",
+            "status": "SUCCESS",
+            "response": "```json\n{\"shots\": [{\"shot_index\": 1, \"script_vi\": \"Xin chào\"}]}\n```\n",
+            "duration_seconds": 7.16,
+            "num_turns": 1,
+            "usage": { "input_tokens": 10415, "output_tokens": 657, "total_tokens": 11072 },
+            "future_cli_field": "should-never-break-unwrapping"
+        })
+        .to_string();
+
+        let unwrapped = extract_json_object(&real_agy_164).unwrap();
+        assert_eq!(
+            unwrapped["shots"][0]["script_vi"].as_str(),
+            Some("Xin chào")
+        );
+
+        let noisy = format!("Loaded workspace skills\n{real_agy_164}");
+        assert!(extract_json_object(&noisy).unwrap().contains_key("shots"));
+
+        let structured = serde_json::json!({
+            "conversation_id": "4e502687-290c-4030-b908-5ed6c68fa5dc",
+            "status": "SUCCESS",
+            "response": "{\"shots\":[{\"shot_index\":1}]}",
+            "structured_output": { "shots": [{ "shot_index": 1 }] },
+            "duration_seconds": 4.45,
+            "num_turns": 1
+        })
+        .to_string();
+        assert!(extract_json_object(&structured).unwrap().contains_key("shots"));
+
+        let err_env = serde_json::json!({
+            "conversation_id": "",
+            "status": "ERROR",
+            "response": "",
+            "error": "invalid model selection",
+            "duration_seconds": 0,
+            "num_turns": 0
+        })
+        .to_string();
+        assert!(extract_json_object(&err_env)
+            .unwrap_err()
+            .message
+            .contains("invalid model"));
+
+        let plain_text_env = serde_json::json!({
+            "conversation_id": "abc-123",
+            "status": "SUCCESS",
+            "response": "Sorry, I could not open the video file.",
+            "duration_seconds": 2.1,
+            "num_turns": 1
+        })
+        .to_string();
+        assert!(extract_json_object(&plain_text_env).is_err());
+
+        // Poisoned cache file storing a raw agy envelope must be ignored and recomputed
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("agy_cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_clone = calls.clone();
+        let raw_clone = real_agy_164.clone();
+        let client = AgyClient::new(Some(cache_dir.clone()), "").with_responder(Arc::new(
+            move |_, _| {
+                *calls_clone.lock().unwrap() += 1;
+                extract_json_object(&raw_clone)
+            },
+        ));
+        let key = client.compute_cache_key("Plan shots", &[]).unwrap();
+        fs::write(cache_dir.join(format!("{key}.json")), &real_agy_164).unwrap();
+
+        let res = client.ask_json("Plan shots", &[]).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(res.contains_key("shots"));
     }
 }

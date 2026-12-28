@@ -66,8 +66,8 @@ jobs:
         env:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          npx --yes @tauri-apps/cli@^2 build --target universal-apple-darwin
-          ./target/universal-apple-darwin/release/videolab-studio --check
+          npx --yes @tauri-apps/cli@^2 build --target universal-apple-darwin --config '{"build":{"beforeBuildCommand":""}}'
+          VIDEOLAB_DATA_DIR="$(mktemp -d)" ./target/universal-apple-darwin/release/videolab-studio --check
           mkdir -p dist
           cp target/universal-apple-darwin/release/bundle/dmg/*.dmg \
             "dist/VideoLab-Studio-v${VERSION}-macOS-Universal.dmg"
@@ -83,56 +83,8 @@ jobs:
             dist/VideoLab-Studio-v*-macOS-Universal.dmg
             dist/VideoLab-Studio-v*-macOS-Universal-App.zip
 
-      - name: Publish macOS installers to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.meta.outputs.tag }}
-          VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          cat > /tmp/release_notes.md << 'EOF'
-          ## VideoLab Studio — Native Desktop App (Tauri v2 + Rust)
-
-          Bản cài đặt **Native 100% (Tauri v2 + Rust)** cho **macOS Universal (Apple Silicon M1–M4 & Intel)** và **Windows 10/11**:
-          - **Khởi động tức thì (< 0.3s)** bằng cửa sổ OS WebView gốc (`WKWebView` / `WebView2`) — **không cần mở Google Chrome, không cần Python/.venv**.
-          - **Video tự có sẵn âm thanh gốc** từ `omni-1.2` / `veo-lite` — **không cần cài đặt `edge-tts`**, ghép video 1-pass tốc độ cao qua phần cứng GPU.
-
-          ### Chọn file tải về
-          | Nền tảng | File cài đặt | Cách dùng |
-          |---|---|---|
-          | 🍎 **macOS Universal (M1–M4 & Intel) — Khuyên dùng** | `VideoLab-Studio-v${VERSION}-macOS-Universal.dmg` | Mở `.dmg`, kéo **VideoLab Studio.app** vào `Applications` |
-          | 🍎 **macOS Universal App (ZIP)** | `VideoLab-Studio-v${VERSION}-macOS-Universal-App.zip` | Giải nén để lấy thẳng **VideoLab Studio.app** |
-          | 🪟 **Windows 10/11 (64-bit)** | `VideoLab-Studio-v${VERSION}-Windows-x64-Setup.exe` | Trình cài đặt 1-click chuẩn NSIS |
-          | 🪟 **Windows Portable** | `VideoLab-Studio-v${VERSION}-Windows-x64-portable.zip` | Giải nén & mở trực tiếp `videolab-studio.exe` |
-
-          ### Lưu ý mở lần đầu trên macOS (ứng dụng mã nguồn mở chưa ký Apple Developer)
-          Nếu macOS cảnh báo chưa xác minh nhà phát triển, mở **Terminal** và chạy:
-          ```bash
-          xattr -dr com.apple.quarantine "/Applications/VideoLab Studio.app"
-          ```
-          *(Hoặc chuột phải vào **VideoLab Studio.app** → chọn **Open** → bấm **Open**).*
-
-          ### Dùng thử ngay không tốn credit
-          - Mở ứng dụng → chọn chế độ **Demo nhanh** ở Bước 1 → dán 1 link TikTok bất kỳ → bấm **Tạo video ngay**.
-          - Để tạo video AI thật bằng Google Flow + Antigravity CLI, cài `ffmpeg`, `yt-dlp`, `gflow-cli` (`gflow auth login --browser chrome`) và `agy CLI`, sau đó kiểm tra trạng thái trong tab **Kết nối & Tín dụng**.
-          EOF
-          sed -i.bak "s/\${VERSION}/${VERSION}/g" /tmp/release_notes.md
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              dist/VideoLab-Studio-v*-macOS-Universal.dmg \
-              dist/VideoLab-Studio-v*-macOS-Universal-App.zip \
-              --clobber
-            gh release edit "$TAG" --title "VideoLab Studio ${TAG}" --notes-file /tmp/release_notes.md
-          else
-            gh release create "$TAG" \
-              dist/VideoLab-Studio-v*-macOS-Universal.dmg \
-              dist/VideoLab-Studio-v*-macOS-Universal-App.zip \
-              --title "VideoLab Studio ${TAG}" \
-              --notes-file /tmp/release_notes.md
-          fi
-
   windows-installer:
-    needs: [meta, macos-universal]
+    needs: meta
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -159,7 +111,7 @@ jobs:
         env:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          npx --yes @tauri-apps/cli@^2 build --bundles nsis
+          npx --yes @tauri-apps/cli@^2 build --bundles nsis --config '{"build":{"beforeBuildCommand":""}}'
           $env:VIDEOLAB_DATA_DIR = Join-Path $env:TEMP "videolab-smoke-win"
           & ".\target\release\videolab-studio.exe" --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -179,13 +131,56 @@ jobs:
             dist/VideoLab-Studio-v*-Windows-x64-Setup.exe
             dist/VideoLab-Studio-v*-Windows-x64-portable.zip
 
-      - name: Upload Windows installers to GitHub Release
-        shell: pwsh
+  publish-release:
+    needs: [meta, macos-universal, windows-installer]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish macOS & Windows native installers to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          gh release upload $env:TAG `
-            dist\VideoLab-Studio-v*-Windows-x64-Setup.exe `
-            dist\VideoLab-Studio-v*-Windows-x64-portable.zip `
-            --clobber
+          ls -lh release-assets/
+          cat > /tmp/release_notes.md << 'EOF'
+          ## VideoLab Studio — Native Desktop App (Tauri v2 + Rust)
+
+          Bản cài đặt **Native 100% (Tauri v2 + Rust)** cho **macOS Universal (Apple Silicon M1–M4 & Intel)** và **Windows 10/11**:
+          - **Khởi động tức thì (< 0.3s)** bằng cửa sổ OS WebView gốc (`WKWebView` / `WebView2`) — **không cần mở Google Chrome, không cần Python/.venv**.
+          - **Video tự có sẵn âm thanh gốc** từ `omni-1.2` / `veo-lite` — **không cần cài đặt `edge-tts`**, ghép video 1-pass tốc độ cao qua phần cứng GPU.
+
+          ### Chọn file tải về
+          | Nền tảng | File cài đặt | Cách dùng |
+          |---|---|---|
+          | 🍎 **macOS Universal (M1–M4 & Intel) — Khuyên dùng** | `VideoLab-Studio-v${VERSION}-macOS-Universal.dmg` | Mở `.dmg`, kéo **VideoLab Studio.app** vào `Applications` |
+          | 🍎 **macOS Universal App (ZIP)** | `VideoLab-Studio-v${VERSION}-macOS-Universal-App.zip` | Giải nén để lấy thẳng **VideoLab Studio.app** |
+          | 🪟 **Windows 10/11 (64-bit)** | `VideoLab-Studio-v${VERSION}-Windows-x64-Setup.exe` | Trình cài đặt 1-click chuẩn NSIS |
+          | 🪟 **Windows Portable** | `VideoLab-Studio-v${VERSION}-Windows-x64-portable.zip` | Giải nén & mở trực tiếp `videolab-studio.exe` |
+
+          ### Lưu ý mở lần đầu trên macOS (ứng dụng mã nguồn mở chưa ký Apple Developer)
+          Nếu macOS cảnh báo chưa xác minh nhà phát triển, mở **Terminal** và chạy:
+          ```bash
+          xattr -dr com.apple.quarantine "/Applications/VideoLab Studio.app"
+          ```
+          *(Hoặc chuột phải vào **VideoLab Studio.app** → chọn **Open** → bấm **Open**).*
+
+          ### Dùng thử ngay không tốn credit
+          - Mở ứng dụng → chọn chế độ **Demo nhanh** ở Bước 1 → dán 1 link TikTok bất kỳ → bấm **Tạo video ngay**.
+          - Để tạo video AI thật bằng Google Flow + Antigravity CLI, cài `ffmpeg`, `yt-dlp`, `gflow-cli` (`gflow auth login --browser chrome`) và `agy CLI`, sau đó kiểm tra trạng thái trong tab **Kết nối & Tín dụng**.
+          EOF
+          sed -i "s/\${VERSION}/${VERSION}/g" /tmp/release_notes.md
+
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/VideoLab-Studio-v* -R "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" --title "VideoLab Studio ${TAG}" --notes-file /tmp/release_notes.md
+          else
+            gh release create "$TAG" release-assets/VideoLab-Studio-v* \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "VideoLab Studio ${TAG}" \
+              --notes-file /tmp/release_notes.md
+          fi
