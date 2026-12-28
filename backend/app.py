@@ -13,7 +13,8 @@ from typing import Any
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from backend.config import AppConfig, load_config
@@ -30,6 +31,7 @@ from backend.models import (
 from backend.pipeline import assembler, ingestor
 from backend.pipeline.agy_client import AgyClient
 from backend.pipeline.gflow_runner import GflowRunner
+from backend.pipeline.ingestor import IngestError
 from backend.pipeline.orchestrator import (
     TERMINAL_STATUSES,
     PipelineOrchestrator,
@@ -45,16 +47,61 @@ ALLOWED_VIDEO_EXTS = frozenset({".mp4", ".mov", ".m4v", ".webm"})
 MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_UPLOAD_VIDEO_BYTES = 250 * 1024 * 1024
 _INTERRUPTED_PREFIX = "interrupted:"
+_NOSNIFF_HEADERS = {"X-Content-Type-Options": "nosniff"}
 
 
 class PatchQaRuleRequest(BaseModel):
     enabled: bool
 
 
-def _is_interrupted_run(run: RunRecord) -> bool:
+def _is_hard_blocked(run: RunRecord) -> bool:
+    return run.status == "policy_blocked" or bool(run.qa2_result and run.qa2_result.hard_blocked)
+
+
+def _has_soft_warnings(run: RunRecord) -> bool:
+    return run.status == "completed_with_warnings" or bool(
+        run.qa2_result and run.qa2_result.has_soft_warnings
+    )
+
+
+def _is_interrupted_run(run: RunRecord, *, active: bool = False) -> bool:
+    if active:
+        return False
     if run.status in INTERRUPTED_STATUSES:
         return True
     return run.status == "failed" and (run.error or "").startswith(_INTERRUPTED_PREFIX)
+
+
+def _base_content_type(request: Request) -> str:
+    return (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+
+
+def _require_json_content_type(request: Request) -> None:
+    if _base_content_type(request) != "application/json":
+        raise HTTPException(
+            status_code=415,
+            detail="Content-Type phải là application/json.",
+        )
+
+
+def _enforce_download_gate(run: RunRecord, *, allow_warning: bool = False) -> None:
+    if _is_hard_blocked(run):
+        raise HTTPException(
+            status_code=409,
+            detail="Không thể xuất/tải video: QA Chặng 2 chặn cứng do vi phạm chính sách lời thoại hoặc watermark.",
+        )
+    if _has_soft_warnings(run):
+        if not run.exported and not allow_warning:
+            raise HTTPException(
+                status_code=409,
+                detail="Video còn cảnh báo mềm từ QA Chặng 2. Cần xác nhận xuất kèm cảnh báo trước khi tải (+0 win_score).",
+            )
+        return
+    if run.status != "completed":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Video chưa hoàn tất kiểm duyệt (status='{run.status}').",
+        )
 
 
 def _validate_identifier(raw: str, label: str = "id") -> str:
@@ -99,12 +146,21 @@ def _guess_media_type(path: Path) -> str:
     return guessed or "application/octet-stream"
 
 
+def _verify_image_bytes(path: Path) -> None:
+    try:
+        with Image.open(path) as img:
+            img.verify()
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
+        raise ValueError(f"Invalid image file: {exc}") from exc
+
+
 async def _save_upload_file(
     upload: UploadFile,
     dest: Path,
     *,
     allowed_exts: frozenset[str],
     max_bytes: int,
+    media_kind: str = "image",
 ) -> Path:
     raw_name = Path(upload.filename or "").name
     ext = Path(raw_name).suffix.lower()
@@ -136,6 +192,19 @@ async def _save_upload_file(
     if written == 0:
         dest.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="File tải lên rỗng.")
+
+    if media_kind == "image":
+        try:
+            await asyncio.to_thread(_verify_image_bytes, dest)
+        except ValueError:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="File ảnh không hợp lệ hoặc bị hỏng.")
+    elif media_kind == "video":
+        try:
+            await asyncio.to_thread(ingestor.probe_video, dest)
+        except IngestError:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="File video không hợp lệ hoặc không có luồng hình.")
     return dest
 
 
@@ -178,9 +247,10 @@ def _serialize_run_detail(
 ) -> dict[str, Any]:
     data = run.model_dump()
     shots = db.get_shots(run.id)
+    active = orchestrator.is_run_active(run.id)
     data["shots"] = [_serialize_shot(run.id, s) for s in shots]
-    data["interrupted"] = _is_interrupted_run(run)
-    data["active"] = orchestrator.is_run_active(run.id)
+    data["active"] = active
+    data["interrupted"] = _is_interrupted_run(run, active=active)
 
     if run.product_lock is not None and data.get("product_lock") is not None:
         data["product_lock"]["reference_image_urls"] = [
@@ -196,7 +266,12 @@ def _serialize_run_detail(
     data["output_ass_url"] = _media_url_from_path(run.id, "output", run.output_ass)
     data["bundle_zip_url"] = (
         f"/api/runs/{run.id}/bundle.zip"
-        if run.output_srt and Path(run.output_srt).is_file() and any(s.clip_path for s in shots)
+        if (
+            not _is_hard_blocked(run)
+            and run.output_srt
+            and Path(run.output_srt).is_file()
+            and any(s.clip_path for s in shots)
+        )
         else None
     )
 
@@ -209,9 +284,14 @@ def _serialize_run_detail(
     return data
 
 
-def _serialize_run_summary(run: RunRecord, db: Database) -> dict[str, Any]:
+def _serialize_run_summary(
+    run: RunRecord,
+    db: Database,
+    orchestrator: PipelineOrchestrator,
+) -> dict[str, Any]:
     shots = db.get_shots(run.id)
     thumb = _media_url_from_path(run.id, "frames", shots[0].frame_path) if shots else None
+    active = orchestrator.is_run_active(run.id)
     return {
         "id": run.id,
         "source_url": run.source_url,
@@ -221,7 +301,8 @@ def _serialize_run_summary(run: RunRecord, db: Database) -> dict[str, Any]:
         "video_model": run.video_model,
         "product_name": run.product_lock.product_name if run.product_lock else run.custom_product_note,
         "category": run.product_lock.category if run.product_lock else "",
-        "interrupted": _is_interrupted_run(run),
+        "active": active,
+        "interrupted": _is_interrupted_run(run, active=active),
         "exported": run.exported,
         "win_score_awarded": run.win_score_awarded,
         "qa_status": run.qa_status,
@@ -332,12 +413,19 @@ def create_app(
 
     @app.put("/api/settings")
     async def put_settings(request: Request) -> dict[str, Any]:
-        payload = await request.json()
+        _require_json_content_type(request)
+        try:
+            payload = await request.json()
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="JSON không hợp lệ.")
         current = database.get_settings().model_dump()
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="Invalid settings payload")
         merged = {**current, **payload}
-        updated = AppSettings.model_validate(merged)
+        try:
+            updated = AppSettings.model_validate(merged)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors())
         saved = database.update_settings(updated)
         orch.agy.model = saved.agy_model
         return saved.model_dump()
@@ -362,38 +450,48 @@ def create_app(
         if not cleaned_name:
             raise HTTPException(status_code=400, detail="Tên nhân vật không được để trống.")
         char_id = f"char_{uuid.uuid4().hex[:10]}"
-        face_ext = Path(face_file.filename or "face.png").suffix.lower() or ".png"
-        face_dest = cfg.characters_dir / f"{char_id}_face{face_ext}"
-        await _save_upload_file(
-            face_file,
-            face_dest,
-            allowed_exts=ALLOWED_IMAGE_EXTS,
-            max_bytes=MAX_UPLOAD_IMAGE_BYTES,
-        )
-
-        body_path_str: str | None = None
-        if body_file is not None and (body_file.filename or "").strip():
-            body_ext = Path(body_file.filename or "body.png").suffix.lower() or ".png"
-            body_dest = cfg.characters_dir / f"{char_id}_body{body_ext}"
+        saved_paths: list[Path] = []
+        try:
+            face_ext = Path(face_file.filename or "face.png").suffix.lower() or ".png"
+            face_dest = cfg.characters_dir / f"{char_id}_face{face_ext}"
             await _save_upload_file(
-                body_file,
-                body_dest,
+                face_file,
+                face_dest,
                 allowed_exts=ALLOWED_IMAGE_EXTS,
                 max_bytes=MAX_UPLOAD_IMAGE_BYTES,
+                media_kind="image",
             )
-            body_path_str = str(body_dest.resolve())
+            saved_paths.append(face_dest)
 
-        profile = CharacterProfile(
-            id=char_id,
-            name=cleaned_name,
-            face_path=str(face_dest.resolve()),
-            body_path=body_path_str,
-            voice_id=voice_id.strip() or "vi-VN-HoaiMyNeural",
-            notes=notes.strip(),
-            source="local",
-        )
-        database.create_character(profile)
-        return _serialize_character(profile)
+            body_path_str: str | None = None
+            if body_file is not None and (body_file.filename or "").strip():
+                body_ext = Path(body_file.filename or "body.png").suffix.lower() or ".png"
+                body_dest = cfg.characters_dir / f"{char_id}_body{body_ext}"
+                await _save_upload_file(
+                    body_file,
+                    body_dest,
+                    allowed_exts=ALLOWED_IMAGE_EXTS,
+                    max_bytes=MAX_UPLOAD_IMAGE_BYTES,
+                    media_kind="image",
+                )
+                saved_paths.append(body_dest)
+                body_path_str = str(body_dest.resolve())
+
+            profile = CharacterProfile(
+                id=char_id,
+                name=cleaned_name,
+                face_path=str(face_dest.resolve()),
+                body_path=body_path_str,
+                voice_id=voice_id.strip() or "vi-VN-HoaiMyNeural",
+                notes=notes.strip(),
+                source="local",
+            )
+            database.create_character(profile)
+            return _serialize_character(profile)
+        except Exception:
+            for p in saved_paths:
+                p.unlink(missing_ok=True)
+            raise
 
     @app.get("/api/characters/{character_id}/media/{kind:path}")
     async def get_character_media(character_id: str, kind: str) -> FileResponse:
@@ -407,7 +505,7 @@ def create_app(
         if not raw_path:
             raise HTTPException(status_code=404, detail="Media not found")
         target = _safe_resolve_child(cfg.characters_dir, Path(raw_path).name)
-        return FileResponse(target, media_type=_guess_media_type(target))
+        return FileResponse(target, media_type=_guess_media_type(target), headers=_NOSNIFF_HEADERS)
 
     @app.delete("/api/characters/{character_id}")
     async def delete_character(character_id: str) -> dict[str, Any]:
@@ -466,7 +564,13 @@ def create_app(
 
     @app.post("/api/runs", status_code=201)
     async def create_run(request: Request) -> dict[str, Any]:
-        content_type = (request.headers.get("content-type") or "").lower()
+        base_ct = _base_content_type(request)
+        if base_ct not in {"multipart/form-data", "application/json"}:
+            raise HTTPException(
+                status_code=415,
+                detail="Content-Type phải là application/json hoặc multipart/form-data.",
+            )
+
         settings = database.get_settings()
         run_id = f"run_{uuid.uuid4().hex[:10]}"
         run_dir = cfg.runs_dir / run_id
@@ -484,119 +588,140 @@ def create_app(
         source_video_path: str | None = None
         saved_custom_photos: list[str] = []
 
-        if "multipart/form-data" in content_type:
-            form = await request.form()
-            source_url = str(form.get("source_url") or "").strip()
-            pinned_raw = str(form.get("pinned_formula_id") or "").strip()
-            pinned_formula_id = pinned_raw or None
-            character_mode = str(form.get("character_mode") or "auto_pov").strip() or "auto_pov"
-            char_raw = str(form.get("character_id") or "").strip()
-            character_id = char_raw or None
-            custom_product_note = str(form.get("custom_product_note") or "").strip()
-            extra_note = str(form.get("extra_note") or "").strip()
-            pause_at_step3 = _parse_bool_form(form.get("pause_at_step3"))
-            vm_raw = str(form.get("video_model") or "").strip()
-            video_model = vm_raw or None
-            prof_raw = str(form.get("profile_name") or "").strip()
-            profile_name = prof_raw or None
-            rm_raw = str(form.get("run_mode") or "").strip()
-            run_mode = rm_raw or settings.default_run_mode
+        try:
+            if base_ct == "multipart/form-data":
+                form = await request.form()
+                source_url = str(form.get("source_url") or "").strip()
+                pinned_raw = str(form.get("pinned_formula_id") or "").strip()
+                pinned_formula_id = pinned_raw or None
+                character_mode = str(form.get("character_mode") or "auto_pov").strip() or "auto_pov"
+                char_raw = str(form.get("character_id") or "").strip()
+                character_id = char_raw or None
+                custom_product_note = str(form.get("custom_product_note") or "").strip()
+                extra_note = str(form.get("extra_note") or "").strip()
+                pause_at_step3 = _parse_bool_form(form.get("pause_at_step3"))
+                vm_raw = str(form.get("video_model") or "").strip()
+                video_model = vm_raw or None
+                prof_raw = str(form.get("profile_name") or "").strip()
+                profile_name = prof_raw or None
+                rm_raw = str(form.get("run_mode") or "").strip()
+                run_mode = rm_raw or settings.default_run_mode
 
-            # Support either uploaded_video or source_video field name.
-            video_upload = form.get("uploaded_video") or form.get("source_video")
-            if isinstance(video_upload, StarletteUploadFile) and (video_upload.filename or "").strip():
-                v_ext = Path(video_upload.filename or "source.mp4").suffix.lower() or ".mp4"
-                v_dest = run_dir / "source" / f"source{v_ext}"
-                await _save_upload_file(
-                    video_upload,
-                    v_dest,
-                    allowed_exts=ALLOWED_VIDEO_EXTS,
-                    max_bytes=MAX_UPLOAD_VIDEO_BYTES,
-                )
-                source_video_path = str(v_dest.resolve())
+                # Support either uploaded_video or source_video field name.
+                video_upload = form.get("uploaded_video") or form.get("source_video")
+                if isinstance(video_upload, StarletteUploadFile) and (video_upload.filename or "").strip():
+                    v_ext = Path(video_upload.filename or "source.mp4").suffix.lower() or ".mp4"
+                    v_dest = run_dir / "source" / f"source{v_ext}"
+                    await _save_upload_file(
+                        video_upload,
+                        v_dest,
+                        allowed_exts=ALLOWED_VIDEO_EXTS,
+                        max_bytes=MAX_UPLOAD_VIDEO_BYTES,
+                        media_kind="video",
+                    )
+                    source_video_path = str(v_dest.resolve())
 
-            photo_uploads = [
-                item
-                for item in form.getlist("custom_product_photos")
-                if isinstance(item, StarletteUploadFile) and (item.filename or "").strip()
-            ]
-            if len(photo_uploads) > MAX_CUSTOM_PRODUCT_PHOTOS:
+                photo_uploads = [
+                    item
+                    for item in form.getlist("custom_product_photos")
+                    if isinstance(item, StarletteUploadFile) and (item.filename or "").strip()
+                ]
+                if len(photo_uploads) > MAX_CUSTOM_PRODUCT_PHOTOS:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Tối đa {MAX_CUSTOM_PRODUCT_PHOTOS} ảnh sản phẩm tải lên.",
+                    )
+                for idx, photo in enumerate(photo_uploads, start=1):
+                    p_ext = Path(photo.filename or f"product_{idx}.png").suffix.lower() or ".png"
+                    p_dest = run_dir / "product_refs" / f"upload_{idx:02d}{p_ext}"
+                    await _save_upload_file(
+                        photo,
+                        p_dest,
+                        allowed_exts=ALLOWED_IMAGE_EXTS,
+                        max_bytes=MAX_UPLOAD_IMAGE_BYTES,
+                        media_kind="image",
+                    )
+                    saved_custom_photos.append(str(p_dest.resolve()))
+            else:
+                try:
+                    raw_body = await request.json()
+                except json.JSONDecodeError:
+                    raise HTTPException(status_code=400, detail="JSON không hợp lệ.")
+                try:
+                    req = CreateRunRequest.model_validate(raw_body)
+                except ValidationError as exc:
+                    raise HTTPException(status_code=422, detail=exc.errors())
+                if req.custom_product_photos:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Vui lòng tải ảnh sản phẩm qua multipart/form-data thay vì gửi đường dẫn cục bộ.",
+                    )
+                source_url = req.source_url.strip()
+                pinned_formula_id = req.pinned_formula_id
+                character_mode = req.character_mode
+                character_id = req.character_id
+                custom_product_note = req.custom_product_note.strip()
+                extra_note = req.extra_note.strip()
+                pause_at_step3 = req.pause_at_step3
+                video_model = req.video_model
+                profile_name = req.profile_name
+                run_mode = req.run_mode
+
+            if source_url and not ingestor.validate_tiktok_url(source_url):
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Tối đa {MAX_CUSTOM_PRODUCT_PHOTOS} ảnh sản phẩm tải lên.",
+                    detail="Link TikTok không hợp lệ. Vui lòng dán link tiktok.com hoặc tải file .mp4.",
                 )
-            for idx, photo in enumerate(photo_uploads, start=1):
-                p_ext = Path(photo.filename or f"product_{idx}.png").suffix.lower() or ".png"
-                p_dest = run_dir / "product_refs" / f"upload_{idx:02d}{p_ext}"
-                await _save_upload_file(
-                    photo,
-                    p_dest,
-                    allowed_exts=ALLOWED_IMAGE_EXTS,
-                    max_bytes=MAX_UPLOAD_IMAGE_BYTES,
+
+            if pinned_formula_id and database.get_trend_formula(pinned_formula_id) is None:
+                raise HTTPException(status_code=404, detail="Không tìm thấy công thức đã ghim.")
+
+            if character_mode == "saved":
+                if not character_id or database.get_character(character_id) is None:
+                    raise HTTPException(status_code=404, detail="Không tìm thấy nhân vật đã chọn.")
+
+            if not source_url and not source_video_path and not (saved_custom_photos and pinned_formula_id):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Vui lòng dán link TikTok mẫu, tải video .mp4, hoặc ghim công thức kèm ảnh sản phẩm riêng.",
                 )
-                saved_custom_photos.append(str(p_dest.resolve()))
-        else:
-            raw_body = await request.json()
-            req = CreateRunRequest.model_validate(raw_body)
-            source_url = req.source_url.strip()
-            pinned_formula_id = req.pinned_formula_id
-            character_mode = req.character_mode
-            character_id = req.character_id
-            custom_product_note = req.custom_product_note.strip()
-            extra_note = req.extra_note.strip()
-            pause_at_step3 = req.pause_at_step3
-            video_model = req.video_model
-            profile_name = req.profile_name
-            run_mode = req.run_mode
-            for p_str in req.custom_product_photos[:MAX_CUSTOM_PRODUCT_PHOTOS]:
-                p = Path(p_str)
-                if p.is_file():
-                    saved_custom_photos.append(str(p.resolve()))
 
-        if source_url and not ingestor.validate_tiktok_url(source_url):
-            raise HTTPException(
-                status_code=400,
-                detail="Link TikTok không hợp lệ. Vui lòng dán link tiktok.com hoặc tải file .mp4.",
-            )
+            try:
+                record = RunRecord(
+                    id=run_id,
+                    source_url=source_url,
+                    source_video_path=source_video_path,
+                    pinned_formula_id=pinned_formula_id,
+                    character_mode=character_mode,  # type: ignore[arg-type]
+                    character_id=character_id,
+                    custom_product_photos=saved_custom_photos,
+                    custom_product_note=custom_product_note,
+                    extra_note=extra_note,
+                    profile_name=profile_name or settings.default_profile,
+                    status="queued",
+                    step=1,
+                    pause_at_step3=pause_at_step3,
+                    run_mode=run_mode,  # type: ignore[arg-type]
+                    video_model=video_model or settings.default_video_model,  # type: ignore[arg-type]
+                    progress_message="Đã tiếp nhận yêu cầu, đang khởi chạy...",
+                )
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=exc.errors())
 
-        if pinned_formula_id and database.get_trend_formula(pinned_formula_id) is None:
-            raise HTTPException(status_code=404, detail="Không tìm thấy công thức đã ghim.")
-
-        if character_mode == "saved":
-            if not character_id or database.get_character(character_id) is None:
-                raise HTTPException(status_code=404, detail="Không tìm thấy nhân vật đã chọn.")
-
-        if not source_url and not source_video_path and not (saved_custom_photos and pinned_formula_id):
-            raise HTTPException(
-                status_code=400,
-                detail="Vui lòng dán link TikTok mẫu, tải video .mp4, hoặc ghim công thức kèm ảnh sản phẩm riêng.",
-            )
-
-        record = RunRecord(
-            id=run_id,
-            source_url=source_url,
-            source_video_path=source_video_path,
-            pinned_formula_id=pinned_formula_id,
-            character_mode=character_mode,  # type: ignore[arg-type]
-            character_id=character_id,
-            custom_product_photos=saved_custom_photos,
-            custom_product_note=custom_product_note,
-            extra_note=extra_note,
-            profile_name=profile_name or settings.default_profile,
-            status="queued",
-            step=1,
-            pause_at_step3=pause_at_step3,
-            run_mode=run_mode,  # type: ignore[arg-type]
-            video_model=video_model or settings.default_video_model,  # type: ignore[arg-type]
-            progress_message="Đã tiếp nhận yêu cầu, đang khởi chạy...",
-        )
-        database.create_run(record)
-        orch.spawn_run(run_id)
-        return _serialize_run_detail(record, database, orch)
+            database.create_run(record)
+            orch.spawn_run(run_id)
+            return _serialize_run_detail(record, database, orch)
+        except Exception:
+            if run_dir.exists():
+                shutil.rmtree(run_dir, ignore_errors=True)
+            raise
 
     @app.get("/api/runs")
     async def list_runs(limit: int = Query(default=10, ge=1, le=50)) -> list[dict[str, Any]]:
-        return [_serialize_run_summary(r, database) for r in database.list_recent_runs(limit=limit)]
+        return [
+            _serialize_run_summary(r, database, orch)
+            for r in database.list_recent_runs(limit=limit)
+        ]
 
     @app.get("/api/runs/{run_id}")
     async def get_run(run_id: str) -> dict[str, Any]:
@@ -671,12 +796,22 @@ def create_app(
         run = database.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
+        if orch.is_run_active(run_id) or orch.is_run_locked(run_id):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Lượt chạy {run_id} đang được xử lý.",
+            )
         if run.status not in {"paused_step3", "needs_frame_fix"}:
             raise HTTPException(
                 status_code=409,
                 detail=f"Không thể tiếp tục từ trạng thái '{run.status}'.",
             )
         shots = database.get_shots(run_id)
+        if not shots:
+            raise HTTPException(
+                status_code=409,
+                detail="Chưa có cảnh storyboard nào để tiếp tục.",
+            )
         failing = [
             s.shot_index + 1
             for s in shots
@@ -713,6 +848,11 @@ def create_app(
         run = database.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
+        if orch.is_run_active(run_id) or orch.is_run_locked(run_id):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Lượt chạy {run_id} đang được xử lý.",
+            )
         if run.status in {"completed", "completed_with_warnings", "policy_blocked"}:
             raise HTTPException(
                 status_code=409,
@@ -750,8 +890,14 @@ def create_app(
         body: RegenerateShotRequest,
     ) -> dict[str, Any]:
         _validate_identifier(run_id, "run_id")
-        if database.get_run(run_id) is None:
+        run = database.get_run(run_id)
+        if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
+        if run.status in {"queued", "running"} or orch.is_run_active(run_id) or orch.is_run_locked(run_id):
+            raise HTTPException(
+                status_code=409,
+                detail="Không thể sửa cảnh khi lượt chạy đang xử lý.",
+            )
         try:
             updated = await orch.regenerate_single_shot(
                 run_id=run_id,
@@ -771,72 +917,74 @@ def create_app(
     async def export_run(run_id: str, body: ExportRequest | None = None) -> dict[str, Any]:
         _validate_identifier(run_id, "run_id")
         req = body or ExportRequest()
-        run = database.get_run(run_id)
-        if run is None:
-            raise HTTPException(status_code=404, detail="Run not found")
+        async with orch.get_run_lock(run_id):
+            run = database.get_run(run_id)
+            if run is None:
+                raise HTTPException(status_code=404, detail="Run not found")
 
-        if run.status == "policy_blocked" or (run.qa2_result and run.qa2_result.hard_blocked):
-            raise HTTPException(
-                status_code=409,
-                detail="Không thể xuất video: QA Chặng 2 chặn cứng do vi phạm chính sách lời thoại hoặc watermark.",
-            )
-
-        if not run.output_mp4 or not Path(run.output_mp4).is_file():
-            raise HTTPException(status_code=409, detail="Video final.mp4 chưa sẵn sàng để xuất.")
-
-        has_warnings = run.status == "completed_with_warnings" or bool(
-            run.qa2_result and run.qa2_result.has_soft_warnings
-        )
-        if has_warnings:
-            if not req.allow_warning:
+            if _is_hard_blocked(run):
                 raise HTTPException(
                     status_code=409,
-                    detail="Video còn cảnh báo mềm từ QA Chặng 2. Cần xác nhận allow_warning=true nếu vẫn muốn xuất (+0 win_score).",
+                    detail="Không thể xuất video: QA Chặng 2 chặn cứng do vi phạm chính sách lời thoại hoặc watermark.",
                 )
+
+            if not run.output_mp4 or not Path(run.output_mp4).is_file():
+                raise HTTPException(status_code=409, detail="Video final.mp4 chưa sẵn sàng để xuất.")
+
+            if _has_soft_warnings(run):
+                if not req.allow_warning:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Video còn cảnh báo mềm từ QA Chặng 2. Cần xác nhận allow_warning=true nếu vẫn muốn xuất (+0 win_score).",
+                    )
+                if not run.exported:
+                    database.update_run(run_id, exported=True)
+                return {
+                    "download_url": f"/api/runs/{run_id}/media/output/{Path(run.output_mp4).name}",
+                    "filename": f"videolab-{run_id}.mp4",
+                    "win_score_delta": 0,
+                    "warning_confirmed": True,
+                    "exported": True,
+                    "bundle_zip_url": f"/api/runs/{run_id}/bundle.zip",
+                }
+
+            if run.status != "completed":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Video chưa hoàn tất kiểm duyệt (status='{run.status}').",
+                )
+
+            delta = 0
             if not run.exported:
-                database.update_run(run_id, exported=True)
+                target_formula_id = run.pinned_formula_id or run.learned_formula_id
+                if target_formula_id:
+                    database.award_formula_score(target_formula_id, delta=2, first_try_qa=False)
+                    delta = 2
+                database.update_run(
+                    run_id,
+                    exported=True,
+                    win_score_awarded=run.win_score_awarded + delta,
+                )
+
             return {
                 "download_url": f"/api/runs/{run_id}/media/output/{Path(run.output_mp4).name}",
                 "filename": f"videolab-{run_id}.mp4",
-                "win_score_delta": 0,
-                "warning_confirmed": True,
+                "win_score_delta": delta,
+                "warning_confirmed": False,
                 "exported": True,
                 "bundle_zip_url": f"/api/runs/{run_id}/bundle.zip",
             }
 
-        if run.status != "completed":
-            raise HTTPException(
-                status_code=409,
-                detail=f"Video chưa hoàn tất kiểm duyệt (status='{run.status}').",
-            )
-
-        delta = 0
-        if not run.exported:
-            target_formula_id = run.pinned_formula_id or run.learned_formula_id
-            if target_formula_id:
-                database.award_formula_score(target_formula_id, delta=2, first_try_qa=False)
-                delta = 2
-            database.update_run(
-                run_id,
-                exported=True,
-                win_score_awarded=run.win_score_awarded + delta,
-            )
-
-        return {
-            "download_url": f"/api/runs/{run_id}/media/output/{Path(run.output_mp4).name}",
-            "filename": f"videolab-{run_id}.mp4",
-            "win_score_delta": delta,
-            "warning_confirmed": False,
-            "exported": True,
-            "bundle_zip_url": f"/api/runs/{run_id}/bundle.zip",
-        }
-
     @app.get("/api/runs/{run_id}/bundle.zip")
-    async def download_bundle_zip(run_id: str) -> FileResponse:
+    async def download_bundle_zip(
+        run_id: str,
+        allow_warning: bool = Query(default=False),
+    ) -> FileResponse:
         _validate_identifier(run_id, "run_id")
         run = database.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
+        _enforce_download_gate(run, allow_warning=allow_warning)
         if not run.output_srt or not Path(run.output_srt).is_file():
             raise HTTPException(status_code=409, detail="Chưa có file phụ đề SRT để đóng gói ZIP.")
         shots = database.get_shots(run_id)
@@ -854,6 +1002,7 @@ def create_app(
             zip_path,
             media_type="application/zip",
             filename=f"videolab-{run_id}-clips.zip",
+            headers=_NOSNIFF_HEADERS,
         )
 
     @app.get("/api/runs/{run_id}/media/{kind}/{filename:path}")
@@ -861,28 +1010,37 @@ def create_app(
         run_id: str,
         kind: str,
         filename: str,
-        download: int = Query(default=0),
+        download: str = Query(default=""),
+        allow_warning: bool = Query(default=False),
     ) -> FileResponse:
         _validate_identifier(run_id, "run_id")
         if kind not in ALLOWED_MEDIA_KINDS:
             raise HTTPException(status_code=400, detail="Invalid media kind")
+        is_download = _parse_bool_form(download)
+        if is_download and kind == "output":
+            run = database.get_run(run_id)
+            if run is None:
+                raise HTTPException(status_code=404, detail="Run not found")
+            _enforce_download_gate(run, allow_warning=allow_warning)
         runs_root = cfg.runs_dir.resolve()
         run_dir = (runs_root / run_id).resolve()
         if not run_dir.is_relative_to(runs_root) or run_dir == runs_root:
             raise HTTPException(status_code=403, detail="Access denied")
         target = _safe_resolve_child(run_dir / kind, filename)
         media_type = _guess_media_type(target)
-        if download:
+        if is_download:
             return FileResponse(
                 target,
                 media_type=media_type,
                 filename=target.name,
                 content_disposition_type="attachment",
+                headers=_NOSNIFF_HEADERS,
             )
         return FileResponse(
             target,
             media_type=media_type,
             content_disposition_type="inline",
+            headers=_NOSNIFF_HEADERS,
         )
 
     # ------------------------------------------------------------------

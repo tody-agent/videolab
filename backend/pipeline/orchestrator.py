@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +82,15 @@ class PipelineOrchestrator:
             lock = asyncio.Lock()
             self._run_locks[run_id] = lock
         return lock
+
+    def get_run_lock(self, run_id: str) -> asyncio.Lock:
+        """Return the per-run async lock used to serialize state transitions and exports."""
+        return self._run_lock(run_id)
+
+    def is_run_locked(self, run_id: str) -> bool:
+        """Return True iff the per-run async lock is currently held."""
+        lock = self._run_locks.get(run_id)
+        return lock is not None and lock.locked()
 
     def _run_dir(self, run_id: str) -> Path:
         return self.config.runs_dir / run_id
@@ -420,8 +431,12 @@ class PipelineOrchestrator:
             )
 
         # Dual-Track: Track A (learner) || Track B1 (product_lock)
+        existing_learned_formula: TrendFormula | None = None
+        if run.learned_formula_id and run.lessons:
+            existing_learned_formula = self.db.get_trend_formula(run.learned_formula_id)
+
         track_a_task: asyncio.Task[TrendFormula | None] | None = None
-        if source_video_path is not None:
+        if source_video_path is not None and existing_learned_formula is None:
             async def _run_track_a() -> TrendFormula | None:
                 try:
                     formula = await learner.analyze_reference_video(
@@ -433,6 +448,9 @@ class PipelineOrchestrator:
                         out_dir=run_dir / "learn",
                         demo_mode=demo_mode,
                     )
+                    current = self.db.get_run(run_id)
+                    if current is None or current.status != "running" or current.step > 2:
+                        return None
                     sheet_path = run_dir / "learn" / "contact_sheet.jpg"
                     sheet_str = str(sheet_path) if sheet_path.is_file() else None
                     self.db.update_run(
@@ -466,13 +484,15 @@ class PipelineOrchestrator:
                     raise
                 except Exception as exc:
                     logger.warning("Track A learner failed for %s: %s", run_id, exc)
-                    self._emit(
-                        run_id,
-                        "learner_warning",
-                        f"Luồng A gặp trục trặc nhẹ ({exc}), vẫn tiếp tục dựng video bình thường.",
-                        step=2,
-                        status="running",
-                    )
+                    current = self.db.get_run(run_id)
+                    if current is not None and current.status == "running" and current.step <= 2:
+                        self._emit(
+                            run_id,
+                            "learner_warning",
+                            f"Luồng A gặp trục trặc nhẹ ({exc}), vẫn tiếp tục dựng video bình thường.",
+                            step=2,
+                            status="running",
+                        )
                     return None
 
             track_a_task = asyncio.create_task(_run_track_a(), name=f"track-a-{run_id}")
@@ -506,27 +526,40 @@ class PipelineOrchestrator:
             return lock
 
         track_b1_task = asyncio.create_task(_run_track_b1(), name=f"track-b1-{run_id}")
+        source_formula: TrendFormula | None = existing_learned_formula
+        try:
+            # Wait for Track B1 (mandatory) and Track A (bounded wait with clean cancel on timeout)
+            prod_lock = await track_b1_task
+            if track_a_task is not None:
+                try:
+                    source_formula = await asyncio.wait_for(
+                        track_a_task,
+                        timeout=TRACK_A_TIMEOUT_SEC,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("Track A timed out after %.1fs for run %s", TRACK_A_TIMEOUT_SEC, run_id)
+                    track_a_task.cancel()
+                    await asyncio.gather(track_a_task, return_exceptions=True)
+                    self._emit(
+                        run_id,
+                        "learner_warning",
+                        "Luồng A phân tích quá thời gian chờ; tiếp tục lập kịch bản theo công thức dự phòng.",
+                        step=2,
+                        status="running",
+                    )
+                    source_formula = None
+        finally:
+            pending_tasks = [
+                task
+                for task in (track_a_task, track_b1_task)
+                if task is not None and not task.done()
+            ]
+            for task in pending_tasks:
+                task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
 
-        # Wait for Track B1 (mandatory) and Track A (bounded wait with fallback)
-        prod_lock = await track_b1_task
-        source_formula: TrendFormula | None = None
-        if track_a_task is not None:
-            try:
-                source_formula = await asyncio.wait_for(
-                    asyncio.shield(track_a_task),
-                    timeout=TRACK_A_TIMEOUT_SEC,
-                )
-            except asyncio.TimeoutError:
-                logger.warning("Track A timed out after %.1fs for run %s", TRACK_A_TIMEOUT_SEC, run_id)
-                self._emit(
-                    run_id,
-                    "learner_warning",
-                    "Luồng A phân tích quá thời gian chờ; tiếp tục lập kịch bản theo công thức dự phòng.",
-                    step=2,
-                    status="running",
-                )
-                source_formula = None
-        elif pinned_formula is not None:
+        if source_formula is None and track_a_task is None and pinned_formula is not None:
             # Hydrate Step 2 lessons/beats from pinned formula when skipping video ingestion.
             self.db.update_run(
                 run_id,
@@ -1300,6 +1333,8 @@ class PipelineOrchestrator:
             run = self.db.get_run(run_id)
             if run is None:
                 raise KeyError(f"Run not found: {run_id}")
+            if run.status in {"queued", "running"}:
+                raise RunStateError("Không thể sửa cảnh khi lượt chạy đang xử lý.")
             prod_lock = run.product_lock
             if prod_lock is None:
                 raise RunStateError("Chưa có thông số khóa sản phẩm để dựng lại cảnh.")
@@ -1328,10 +1363,14 @@ class PipelineOrchestrator:
                 else target.duration_sec
             )
 
-            # Update in-memory copy to compile the refreshed 6-block prompt.
-            target.script_vi = new_script
-            target.background_vi = new_bg
-            target.duration_sec = new_dur
+            # Work on a copy so DB & prior media remain untouched on partial failure.
+            draft = target.model_copy(
+                update={
+                    "script_vi": new_script,
+                    "background_vi": new_bg,
+                    "duration_sec": new_dur,
+                }
+            )
 
             prod_refs = [Path(p) for p in prod_lock.reference_images if Path(p).is_file()]
             char_refs, _ = await product_lock.resolve_character_refs(
@@ -1350,7 +1389,7 @@ class PipelineOrchestrator:
                 eff_prompt = image_prompt_en.strip()
             else:
                 eff_prompt = prompt_compiler.compile_nano3_prompt(
-                    shot=target,
+                    shot=draft,
                     product_lock=prod_lock,
                     product_ref_count=len(prod_refs),
                     char_ref_count=len(char_refs),
@@ -1360,6 +1399,159 @@ class PipelineOrchestrator:
 
             frame_out = run_dir / "frames" / f"shot_{shot_index:02d}.png"
             frame_out.parent.mkdir(parents=True, exist_ok=True)
+
+            is_step4_rebuild = (
+                run.step == 4
+                and bool(run.output_mp4)
+                and run.status in {"completed", "completed_with_warnings", "policy_blocked"}
+            )
+
+            if is_step4_rebuild:
+                with tempfile.TemporaryDirectory(prefix=f"regen_{shot_index}_", dir=str(run_dir)) as tmp:
+                    tmp_dir = Path(tmp)
+                    staged_frame = tmp_dir / f"shot_{shot_index:02d}.png"
+                    await eff_gflow.generate_image_i2i(
+                        prompt=eff_prompt,
+                        refs=[*prod_refs, *char_refs],
+                        out_file=staged_frame,
+                        project_id=flow_project_id,
+                        profile=run.profile_name,
+                        model="nano3",
+                        aspect="9:16",
+                        shot_label=f"Cảnh {shot_index + 1}",
+                        product_name=prod_lock.product_name,
+                    )
+                    qa1 = await qa_auditor.audit_frame_stage1(
+                        frame_path=staged_frame,
+                        product_lock=prod_lock,
+                        shot=draft,
+                        agy=self.agy,
+                        demo_mode=demo_mode,
+                        simulated_fail_count=0,
+                    )
+                    if not qa1.passed:
+                        self._emit(
+                            run_id,
+                            "shot_qa_failed",
+                            f"Bản sửa Cảnh {shot_index + 1} chưa đạt QA Chặng 1; giữ nguyên video trước đó.",
+                            step=run.step,
+                            status=run.status,
+                            data={
+                                "shot_index": shot_index,
+                                "passed": False,
+                                "notes_vi": qa1.notes_vi,
+                            },
+                        )
+                        return self.db.get_run(run_id) or run
+
+                    voice_id = self._resolve_voice_id(run)
+                    staged_tts = tmp_dir / f"shot_{shot_index:02d}.wav"
+                    tts_dest = run_dir / "tts" / f"shot_{shot_index:02d}.wav"
+                    if script_changed or not target.tts_path or not Path(target.tts_path).is_file():
+                        tts_sec = await voice_tts.synthesize_shot_tts(
+                            text=new_script,
+                            out_path=staged_tts,
+                            voice_id=voice_id,
+                            demo_mode=demo_mode,
+                        )
+                        use_tts_for_asm = staged_tts
+                        commit_tts = True
+                    else:
+                        use_tts_for_asm = Path(target.tts_path)
+                        tts_dest = use_tts_for_asm
+                        tts_sec = await asyncio.to_thread(voice_tts.probe_audio_duration, use_tts_for_asm)
+                        commit_tts = False
+
+                    target_dur = voice_tts.compute_target_duration(tts_sec, video_model=run.video_model)
+                    staged_clip = tmp_dir / f"shot_{shot_index:02d}.mp4"
+                    clip_dest = run_dir / "clips" / f"shot_{shot_index:02d}.mp4"
+                    motion_prompt = draft.motion_prompt_en or prompt_compiler.compile_motion_prompt(draft)
+                    dur_arg = None if run.video_model == "veo-lite" else int(round(max(3, min(15, target_dur))))
+                    await eff_gflow.generate_video_i2v(
+                        initial_frame=staged_frame,
+                        prompt=motion_prompt,
+                        out_file=staged_clip,
+                        project_id=flow_project_id,
+                        profile=run.profile_name,
+                        model=run.video_model,
+                        duration_sec=dur_arg,
+                        aspect="9:16",
+                    )
+
+                    # Build staged shot lists without touching persisted DB rows yet.
+                    asm_clips = [
+                        staged_clip if s.shot_index == shot_index else Path(s.clip_path)  # type: ignore[arg-type]
+                        for s in shots
+                    ]
+                    asm_tts = [
+                        use_tts_for_asm if s.shot_index == shot_index else Path(s.tts_path)  # type: ignore[arg-type]
+                        for s in shots
+                    ]
+                    asm_scripts = [
+                        new_script if s.shot_index == shot_index else s.script_vi
+                        for s in shots
+                    ]
+
+                    staged_mp4 = tmp_dir / "final.mp4"
+                    staged_srt = tmp_dir / "subtitles.srt"
+                    staged_ass = tmp_dir / "subtitles.ass"
+                    bgm_path, bgm_volume = self._resolve_bgm_path()
+                    await asyncio.to_thread(
+                        assembler.assemble_final_video,
+                        asm_clips,
+                        asm_tts,
+                        asm_scripts,
+                        staged_mp4,
+                        staged_srt,
+                        staged_ass,
+                        bgm_path,
+                        bgm_volume,
+                    )
+                    srt_text = staged_srt.read_text(encoding="utf-8")
+                    qa2 = await qa_auditor.audit_video_stage2(
+                        staged_mp4, srt_text, prod_lock, self.agy, demo_mode=demo_mode
+                    )
+
+                    # Commit staged media atomically only after full rebuild + QA2 succeeded.
+                    out_dir = run_dir / "output"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    tts_dest.parent.mkdir(parents=True, exist_ok=True)
+                    clip_dest.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(staged_frame, frame_out)
+                    if commit_tts:
+                        os.replace(staged_tts, tts_dest)
+                    os.replace(staged_clip, clip_dest)
+                    final_mp4 = out_dir / "final.mp4"
+                    final_srt = out_dir / "subtitles.srt"
+                    final_ass = out_dir / "subtitles.ass"
+                    os.replace(staged_mp4, final_mp4)
+                    os.replace(staged_srt, final_srt)
+                    os.replace(staged_ass, final_ass)
+
+                    self.db.update_shot(
+                        run_id,
+                        shot_index,
+                        script_vi=new_script,
+                        background_vi=new_bg,
+                        duration_sec=float(target_dur),
+                        image_prompt_en=eff_prompt,
+                        motion_prompt_en=motion_prompt,
+                        frame_path=str(frame_out),
+                        tts_path=str(tts_dest),
+                        clip_path=str(clip_dest),
+                        qa1_result=qa1,
+                        status="clip_ready",
+                    )
+                    self.db.update_run(
+                        run_id,
+                        output_mp4=str(final_mp4),
+                        output_srt=str(final_srt),
+                        output_ass=str(final_ass),
+                        exported=False,
+                    )
+                    return await self._finalize_run_after_qa2(run_id, qa2, qa2_did_retry=True)
+
+            # Step 3 single-shot edit: stage frame cleanly, swap on completion, reset exported if set.
             await eff_gflow.generate_image_i2i(
                 prompt=eff_prompt,
                 refs=[*prod_refs, *char_refs],
@@ -1375,7 +1567,7 @@ class PipelineOrchestrator:
             qa1 = await qa_auditor.audit_frame_stage1(
                 frame_path=frame_out,
                 product_lock=prod_lock,
-                shot=target,
+                shot=draft,
                 agy=self.agy,
                 demo_mode=demo_mode,
                 simulated_fail_count=0,
@@ -1395,71 +1587,8 @@ class PipelineOrchestrator:
                 updated_fields["tts_path"] = None
 
             self.db.update_shot(run_id, shot_index, **updated_fields)
-
-            # If editing from Step 4 with an already-assembled video, refresh only this shot's TTS+clip and re-audit.
-            if (
-                run.step == 4
-                and run.output_mp4
-                and qa1.passed
-                and run.status in {"completed", "completed_with_warnings", "policy_blocked"}
-            ):
-                voice_id = self._resolve_voice_id(run)
-                tts_out = run_dir / "tts" / f"shot_{shot_index:02d}.wav"
-                if script_changed or not target.tts_path or not Path(target.tts_path).is_file():
-                    tts_sec = await voice_tts.synthesize_shot_tts(
-                        text=new_script,
-                        out_path=tts_out,
-                        voice_id=voice_id,
-                        demo_mode=demo_mode,
-                    )
-                else:
-                    tts_out = Path(target.tts_path)
-                    tts_sec = await asyncio.to_thread(voice_tts.probe_audio_duration, tts_out)
-                target_dur = voice_tts.compute_target_duration(tts_sec, video_model=run.video_model)
-                clip_out = run_dir / "clips" / f"shot_{shot_index:02d}.mp4"
-                motion_prompt = target.motion_prompt_en or prompt_compiler.compile_motion_prompt(target)
-                dur_arg = None if run.video_model == "veo-lite" else int(round(max(3, min(15, target_dur))))
-                await eff_gflow.generate_video_i2v(
-                    initial_frame=frame_out,
-                    prompt=motion_prompt,
-                    out_file=clip_out,
-                    project_id=flow_project_id,
-                    profile=run.profile_name,
-                    model=run.video_model,
-                    duration_sec=dur_arg,
-                    aspect="9:16",
-                )
-                self.db.update_shot(
-                    run_id,
-                    shot_index,
-                    tts_path=str(tts_out),
-                    clip_path=str(clip_out),
-                    duration_sec=float(target_dur),
-                    status="clip_ready",
-                )
-
-                current_shots = self.db.get_shots(run_id)
-                out_dir = run_dir / "output"
-                final_mp4 = out_dir / "final.mp4"
-                final_srt = out_dir / "subtitles.srt"
-                final_ass = out_dir / "subtitles.ass"
-                bgm_path, bgm_volume = self._resolve_bgm_path()
-                await asyncio.to_thread(
-                    assembler.assemble_final_video,
-                    [Path(s.clip_path) for s in current_shots],  # type: ignore[arg-type]
-                    [Path(s.tts_path) for s in current_shots],  # type: ignore[arg-type]
-                    [s.script_vi for s in current_shots],
-                    final_mp4,
-                    final_srt,
-                    final_ass,
-                    bgm_path,
-                    bgm_volume,
-                )
-                srt_text = final_srt.read_text(encoding="utf-8")
-                qa2 = await qa_auditor.audit_video_stage2(
-                    final_mp4, srt_text, prod_lock, self.agy, demo_mode=demo_mode
-                )
-                return await self._finalize_run_after_qa2(run_id, qa2, qa2_did_retry=True)
+            if run.exported:
+                self.db.update_run(run_id, exported=False)
 
             # At Step 3: promote needs_frame_fix back to paused_step3 once all shots pass QA1.
             refreshed_shots = self.db.get_shots(run_id)

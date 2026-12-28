@@ -986,3 +986,486 @@ async def test_audio_policy_and_motion_morph_retry_routes(tmp_path: Path) -> Non
     finally:
         db.close()
 
+
+async def test_json_rejects_local_photo_paths_and_non_json_content_type(tmp_path: Path) -> None:
+    cfg, db, orch, app = _make_test_env(tmp_path)
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            bad_photos = await client.post(
+                "/api/runs",
+                json={
+                    "source_url": "https://www.tiktok.com/@shop/video/111222",
+                    "custom_product_photos": ["/etc/passwd"],
+                    "run_mode": "demo",
+                },
+            )
+            assert bad_photos.status_code == 400
+
+            text_run = await client.post(
+                "/api/runs",
+                content='{"source_url":"https://www.tiktok.com/@shop/video/111222"}',
+                headers={"Content-Type": "text/plain"},
+            )
+            assert text_run.status_code == 415
+
+            text_settings = await client.put(
+                "/api/settings",
+                content='{"default_video_model":"veo-lite"}',
+                headers={"Content-Type": "text/plain"},
+            )
+            assert text_settings.status_code == 415
+            await orch.shutdown()
+    finally:
+        db.close()
+
+
+async def test_export_gates_block_download_and_bundle_zip_for_policy_blocked_and_unconfirmed_warning(
+    tmp_path: Path,
+) -> None:
+    cfg, db, orch, app = _make_test_env(tmp_path)
+    try:
+        def _seed_finished(run_id: str, status: str, qa2: QaStage2Result) -> None:
+            rdir = cfg.runs_dir / run_id
+            (rdir / "output").mkdir(parents=True, exist_ok=True)
+            (rdir / "clips").mkdir(parents=True, exist_ok=True)
+            mp4 = rdir / "output" / "final.mp4"
+            srt = rdir / "output" / "subtitles.srt"
+            clip = rdir / "clips" / "shot_00.mp4"
+            mp4.write_bytes(b"mp4-bytes")
+            srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nXin chào\n", encoding="utf-8")
+            clip.write_bytes(b"clip-bytes")
+            db.create_run(
+                {
+                    "id": run_id,
+                    "source_url": f"https://www.tiktok.com/@shop/video/{run_id}",
+                    "status": status,
+                    "step": 4,
+                    "output_mp4": str(mp4),
+                    "output_srt": str(srt),
+                    "qa2_result": qa2,
+                }
+            )
+            db.upsert_shots(
+                run_id,
+                [ShotSpec(shot_index=0, duration_sec=3.0, script_vi="Xin chào", clip_path=str(clip))],
+            )
+
+        _seed_finished(
+            "run_blk",
+            "policy_blocked",
+            QaStage2Result(passed=False, hard_blocked=True, audio_policy_clean=False, retry_route="audio_policy"),
+        )
+        _seed_finished(
+            "run_warn",
+            "completed_with_warnings",
+            QaStage2Result(passed=False, hard_blocked=False, has_soft_warnings=True, retry_route="motion_morph"),
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            blk_detail = await client.get("/api/runs/run_blk")
+            assert blk_detail.status_code == 200
+            assert blk_detail.json()["bundle_zip_url"] is None
+
+            blk_dl = await client.get("/api/runs/run_blk/media/output/final.mp4?download=1")
+            assert blk_dl.status_code == 409
+            blk_zip = await client.get("/api/runs/run_blk/bundle.zip")
+            assert blk_zip.status_code == 409
+            # Inline preview remains accessible for review
+            blk_inline = await client.get("/api/runs/run_blk/media/output/final.mp4")
+            assert blk_inline.status_code == 200
+            assert blk_inline.headers.get("x-content-type-options") == "nosniff"
+
+            warn_dl = await client.get("/api/runs/run_warn/media/output/final.mp4?download=1")
+            assert warn_dl.status_code == 409
+            warn_zip = await client.get("/api/runs/run_warn/bundle.zip")
+            assert warn_zip.status_code == 409
+            # Query-level ack or POST /export allows download
+            warn_dl_ok = await client.get(
+                "/api/runs/run_warn/media/output/final.mp4?download=true&allow_warning=true"
+            )
+            assert warn_dl_ok.status_code == 200
+            exp_warn = await client.post("/api/runs/run_warn/export", json={"allow_warning": True})
+            assert exp_warn.status_code == 200
+            assert (await client.get("/api/runs/run_warn/bundle.zip")).status_code == 200
+            await orch.shutdown()
+    finally:
+        db.close()
+
+
+async def test_active_run_reports_interrupted_false_in_list_runs(tmp_path: Path) -> None:
+    cfg, db, orch, app = _make_test_env(tmp_path)
+    try:
+        db.create_run(
+            {
+                "id": "run_active_check",
+                "source_url": "https://www.tiktok.com/@u/video/99",
+                "status": "running",
+                "step": 2,
+            }
+        )
+        gate = asyncio.Event()
+
+        async def hold() -> None:
+            await gate.wait()
+
+        task = orch._spawn_task("run_active_check", hold())
+        await asyncio.sleep(0)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            runs = (await client.get("/api/runs")).json()
+            entry = next(r for r in runs if r["id"] == "run_active_check")
+            assert entry["active"] is True
+            assert entry["interrupted"] is False
+        gate.set()
+        await task
+        await orch.shutdown()
+    finally:
+        db.close()
+
+
+async def test_invalid_uploads_and_payloads_return_4xx_without_orphan_dirs(tmp_path: Path) -> None:
+    cfg, db, orch, app = _make_test_env(tmp_path)
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            bad_json = await client.post(
+                "/api/runs",
+                content="{bad json",
+                headers={"Content-Type": "application/json"},
+            )
+            assert bad_json.status_code == 400
+
+            bad_settings_json = await client.put(
+                "/api/settings",
+                content="{bad",
+                headers={"Content-Type": "application/json"},
+            )
+            assert bad_settings_json.status_code == 400
+
+            bad_settings_val = await client.put(
+                "/api/settings",
+                json={"default_video_model": "invalid-model"},
+            )
+            assert bad_settings_val.status_code == 422
+
+            form_urlencoded = await client.post(
+                "/api/runs",
+                data={
+                    "source_url": "https://www.tiktok.com/@shop/video/123",
+                    "character_mode": "bogus_mode",
+                    "run_mode": "bogus_run",
+                },
+            )
+            assert form_urlencoded.status_code == 415
+
+            bad_mp = await client.post(
+                "/api/runs",
+                data={
+                    "source_url": "https://www.tiktok.com/@shop/video/123",
+                    "character_mode": "bogus_mode",
+                    "run_mode": "bogus_run",
+                },
+                files=[("custom_product_photos", ("ok.png", _make_png_bytes(), "image/png"))],
+            )
+            assert bad_mp.status_code == 422
+            assert list(cfg.runs_dir.glob("run_*")) == []
+
+            spoof_png = await client.post(
+                "/api/runs",
+                data={
+                    "source_url": "https://www.tiktok.com/@shop/video/123",
+                    "run_mode": "demo",
+                },
+                files=[("custom_product_photos", ("fake.png", b"not-a-real-png", "image/png"))],
+            )
+            assert spoof_png.status_code == 400
+            assert list(cfg.runs_dir.glob("run_*")) == []
+
+            # Character upload cleans up face file if body file is spoofed
+            before_chars = set(cfg.characters_dir.glob("*"))
+            spoof_char = await client.post(
+                "/api/characters",
+                data={"name": "BadChar"},
+                files={
+                    "face_file": ("face.png", _make_png_bytes(), "image/png"),
+                    "body_file": ("body.png", b"corrupt-body", "image/png"),
+                },
+            )
+            assert spoof_char.status_code == 400
+            assert set(cfg.characters_dir.glob("*")) == before_chars
+            await orch.shutdown()
+    finally:
+        db.close()
+
+
+async def test_concurrent_double_export_awards_plus_2_once(tmp_path: Path) -> None:
+    cfg, db, orch, app = _make_test_env(tmp_path)
+    try:
+        formula = db.list_trend_formulas()[0]
+        base_score = formula.win_score
+        rdir = cfg.runs_dir / "run_race_exp" / "output"
+        rdir.mkdir(parents=True, exist_ok=True)
+        mp4 = rdir / "final.mp4"
+        mp4.write_bytes(b"final-mp4")
+        db.create_run(
+            {
+                "id": "run_race_exp",
+                "source_url": "https://www.tiktok.com/@shop/video/555",
+                "learned_formula_id": formula.id,
+                "status": "completed",
+                "step": 4,
+                "output_mp4": str(mp4),
+            }
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r1, r2 = await asyncio.gather(
+                client.post("/api/runs/run_race_exp/export", json={"allow_warning": False}),
+                client.post("/api/runs/run_race_exp/export", json={"allow_warning": False}),
+            )
+            assert r1.status_code == 200 and r2.status_code == 200
+            deltas = sorted([r1.json()["win_score_delta"], r2.json()["win_score_delta"]])
+            assert deltas == [0, 2]
+            assert db.get_trend_formula(formula.id).win_score == base_score + 2
+            await orch.shutdown()
+    finally:
+        db.close()
+
+
+async def test_regenerate_and_continue_lock_guards(tmp_path: Path) -> None:
+    cfg, db, orch, app = _make_test_env(tmp_path)
+    try:
+        db.create_run(
+            {
+                "id": "run_busy",
+                "source_url": "https://www.tiktok.com/@u/video/1",
+                "status": "running",
+                "step": 3,
+                "product_lock": ProductLockSpec(category="Mỹ phẩm", product_name="Serum"),
+            }
+        )
+        db.upsert_shots("run_busy", [ShotSpec(shot_index=0, script_vi="Test")])
+
+        db.create_run(
+            {
+                "id": "run_empty_shots",
+                "source_url": "https://www.tiktok.com/@u/video/2",
+                "status": "paused_step3",
+                "step": 3,
+            }
+        )
+
+        db.create_run(
+            {
+                "id": "run_locked",
+                "source_url": "https://www.tiktok.com/@u/video/3",
+                "status": "paused_step3",
+                "step": 3,
+            }
+        )
+        db.upsert_shots("run_locked", [ShotSpec(shot_index=0, script_vi="Locked")])
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            regen_busy = await client.post(
+                "/api/runs/run_busy/shots/0/regenerate",
+                json={"script_vi": "Nope"},
+            )
+            assert regen_busy.status_code == 409
+
+            cont_empty = await client.post("/api/runs/run_empty_shots/continue")
+            assert cont_empty.status_code == 409
+
+            async with orch.get_run_lock("run_locked"):
+                assert (await client.post("/api/runs/run_locked/continue")).status_code == 409
+                assert (await client.post("/api/runs/run_locked/resume")).status_code == 409
+                assert (
+                    await client.post("/api/runs/run_locked/shots/0/regenerate", json={"script_vi": "x"})
+                ).status_code == 409
+            await orch.shutdown()
+    finally:
+        db.close()
+
+
+async def test_auto_synth_reuses_portrait_and_track_a_skips_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.pipeline import learner, product_lock
+
+    synth_calls = 0
+
+    class CountingGflow(gflow_runner.GflowRunner):
+        async def generate_image_i2i(self, *args: Any, **kwargs: Any) -> Path:
+            nonlocal synth_calls
+            if kwargs.get("shot_label") == "CHAR":
+                synth_calls += 1
+            out_file = Path(kwargs["out_file"])
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_bytes(_make_png_bytes())
+            return out_file
+
+        async def generate_video_i2v(self, *args: Any, **kwargs: Any) -> Path:
+            out_file = Path(kwargs["out_file"])
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_bytes(b"clip")
+            return out_file
+
+    cfg, db, orch, _app = _make_test_env(tmp_path, gflow=CountingGflow(demo_mode=True))
+    try:
+        char_dir = cfg.runs_dir / "run_synth" / "character"
+        refs1, _ = await product_lock.resolve_character_refs(
+            mode="auto_synth",
+            run_dir=char_dir,
+            db=db,
+            gflow=orch.gflow,
+            project_id="demo-proj",
+        )
+        refs2, _ = await product_lock.resolve_character_refs(
+            mode="auto_synth",
+            run_dir=char_dir,
+            db=db,
+            gflow=orch.gflow,
+            project_id="demo-proj",
+        )
+        assert refs1 == refs2
+        assert synth_calls == 1
+
+        # Track A must be skipped on resume when learned_formula_id and lessons are already persisted.
+        async def fail_learner(*args: Any, **kwargs: Any) -> TrendFormula:
+            raise AssertionError("Track A learner must be skipped on resume when already learned")
+
+        monkeypatch.setattr(learner, "analyze_reference_video", fail_learner)
+        seeded_formula = db.list_trend_formulas()[0]
+        src_video = cfg.runs_dir / "run_resume_skip" / "source" / "source.mp4"
+        src_video.parent.mkdir(parents=True, exist_ok=True)
+        ingestor.generate_demo_source_video(src_video)
+
+        run = db.create_run(
+            {
+                "id": "run_resume_skip",
+                "source_url": seeded_formula.source_url,
+                "source_video_path": str(src_video),
+                "source_duration_sec": 4.0,
+                "learned_formula_id": seeded_formula.id,
+                "lessons": seeded_formula.lessons,
+                "product_lock": ProductLockSpec(category="Mỹ phẩm", product_name="Serum Resume"),
+                "status": "failed",
+                "step": 2,
+                "run_mode": "demo",
+                "pause_at_step3": True,
+                "error": "interrupted: simulated restart",
+            }
+        )
+        await orch.resume_run(run.id)
+        after = db.get_run(run.id)
+        assert after is not None and after.status == "paused_step3"
+        assert after.learned_formula_id == seeded_formula.id
+        await orch.shutdown()
+    finally:
+        db.close()
+
+
+async def test_step4_regenerate_preserves_prior_video_on_qa1_fail_and_resets_exported_on_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, db, orch, _app = _make_test_env(tmp_path)
+    try:
+        rdir = cfg.runs_dir / "run_step4_regen"
+        for sub in ("frames", "tts", "clips", "output"):
+            (rdir / sub).mkdir(parents=True, exist_ok=True)
+        frame = rdir / "frames" / "shot_00.png"
+        frame.write_bytes(_make_png_bytes((200, 180, 160)))
+        tts = rdir / "tts" / "shot_00.wav"
+        from backend.pipeline import voice_tts
+
+        await voice_tts.synthesize_shot_tts("Xin chào", tts, demo_mode=True)
+        clip = rdir / "clips" / "shot_00.mp4"
+        clip.write_bytes(b"old-clip")
+        mp4 = rdir / "output" / "final.mp4"
+        mp4.write_bytes(b"old-final-mp4")
+        srt = rdir / "output" / "subtitles.srt"
+        srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nXin chào\n", encoding="utf-8")
+        ass = rdir / "output" / "subtitles.ass"
+        ass.write_text("[Script Info]\n", encoding="utf-8")
+
+        prod_lock = ProductLockSpec(category="Mỹ phẩm", product_name="Serum Atomic")
+        db.create_run(
+            {
+                "id": "run_step4_regen",
+                "source_url": "https://www.tiktok.com/@shop/video/777",
+                "product_lock": prod_lock,
+                "status": "completed",
+                "step": 4,
+                "run_mode": "demo",
+                "exported": True,
+                "output_mp4": str(mp4),
+                "output_srt": str(srt),
+                "output_ass": str(ass),
+            }
+        )
+        db.upsert_shots(
+            "run_step4_regen",
+            [
+                ShotSpec(
+                    shot_index=0,
+                    duration_sec=3.0,
+                    script_vi="Xin chào",
+                    frame_path=str(frame),
+                    tts_path=str(tts),
+                    clip_path=str(clip),
+                    status="completed",
+                )
+            ],
+        )
+
+        # 1) QA1 fail during Step-4 regen leaves prior final.mp4 & exported untouched
+        async def fail_qa1(*args: Any, **kwargs: Any) -> QaStage1Result:
+            return QaStage1Result(passed=False, notes_vi="Frame mới lỗi.")
+
+        monkeypatch.setattr(qa_auditor, "audit_frame_stage1", fail_qa1)
+        res_fail = await orch.regenerate_single_shot("run_step4_regen", 0, script_vi="Câu mới lỗi")
+        assert mp4.read_bytes() == b"old-final-mp4"
+        assert res_fail.exported is True
+        assert db.get_shots("run_step4_regen")[0].script_vi == "Xin chào"
+
+        # 2) Passing Step-4 regen commits atomically and resets exported=False
+        async def pass_qa1(*args: Any, **kwargs: Any) -> QaStage1Result:
+            return QaStage1Result(
+                passed=True,
+                product_identity=96.0,
+                label_visible=True,
+                label_text_legibility=94.0,
+                scale_accuracy=95.0,
+            )
+
+        async def warn_qa2(*args: Any, **kwargs: Any) -> QaStage2Result:
+            return QaStage2Result(
+                passed=False,
+                hard_blocked=False,
+                has_soft_warnings=True,
+                retry_route="motion_morph",
+            )
+
+        def fast_asm(clips, tts_files, scripts, out_mp4, out_srt, out_ass, bgm_path=None, bgm_volume=0.14):
+            Path(out_mp4).write_bytes(b"new-final-mp4")
+            Path(out_srt).write_text("1\n00:00:00,000 --> 00:00:02,000\nCâu mới\n", encoding="utf-8")
+            Path(out_ass).write_text("[Script Info]\nnew\n", encoding="utf-8")
+            return {"duration_sec": 3.0}
+
+        monkeypatch.setattr(qa_auditor, "audit_frame_stage1", pass_qa1)
+        monkeypatch.setattr(qa_auditor, "audit_video_stage2", warn_qa2)
+        monkeypatch.setattr(assembler, "assemble_final_video", fast_asm)
+
+        res_ok = await orch.regenerate_single_shot("run_step4_regen", 0, script_vi="Câu mới")
+        assert mp4.read_bytes() == b"new-final-mp4"
+        assert res_ok.exported is False
+        assert res_ok.status == "completed_with_warnings"
+        assert db.get_shots("run_step4_regen")[0].script_vi == "Câu mới"
+        await orch.shutdown()
+    finally:
+        db.close()
+
+

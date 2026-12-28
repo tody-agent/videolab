@@ -406,6 +406,8 @@ async def resolve_character_refs(
             persona_hint.strip()
             or "Young Vietnamese UGC reviewer, natural soft daylight, warm minimal style"
         )
+        if synth_path.is_file() and synth_path.stat().st_size > 0:
+            return ([synth_path], persona_desc)
         synth_prompt = (
             "Neutral studio portrait reference of a fictional adult creator for consistent UGC product reviews. "
             f"Persona: {persona_desc}. Natural skin texture, relaxed closed-lip gentle smile, "
