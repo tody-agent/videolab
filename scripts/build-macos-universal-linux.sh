@@ -31,7 +31,7 @@ docker run --rm \
   joseluisq/rust-linux-darwin-builder:latest \
   bash -c "
     set -euo pipefail
-    rustup toolchain install stable --profile minimal --target aarch64-apple-darwin x86_64-apple-darwin
+    rustup toolchain install stable --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
     rustup default stable
     export AR_aarch64_apple_darwin=\$(ls /usr/local/osxcross/target/bin/aarch64-apple-darwin*-ar | head -n1)
     export AR_x86_64_apple_darwin=\$(ls /usr/local/osxcross/target/bin/x86_64-apple-darwin*-ar | head -n1)
