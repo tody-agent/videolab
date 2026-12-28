@@ -222,6 +222,8 @@ cài Node.js). Thoát hẳn Claude Desktop rồi mở lại.
 
 Máy chủ nghe ở một địa chỉ khác `127.0.0.1` (mạng nội bộ) thì thêm `"--allow-http"` vào cuối `args`.
 
+> **Cảnh báo bảo mật:** Không dùng `--allow-http` trên Wi-Fi công cộng hoặc mạng không tin cậy. Khi chạy HTTP thuần qua LAN, header `X-API-Key` / `Authorization: Bearer` và file tải về từ `/api/files/{filename}` đều truyền dạng rõ (plaintext). Khuyến nghị giữ `127.0.0.1` và dùng reverse proxy có TLS, SSH tunnel hoặc Tailscale khi truy cập từ xa; đồng thời tránh lưu/chia sẻ log có chứa tham số `?key=`.
+
 ### Chín công cụ
 
 | Công cụ | Việc | Tương đương REST |
@@ -339,6 +341,9 @@ trả danh sách công cụ kèm sơ đồ tham số.
   **Đừng dùng `127.0.0.0`** — đó là địa chỉ *network* của loopback, không client nào
   connect tới được. Muốn truy cập qua internet thì vẫn phải tự dựng tunnel/reverse
   proxy. Cho truy cập LAN, nhớ mở cổng trên tường lửa hệ điều hành.
+  **Lưu ý bảo mật:** bind `0.0.0.0` hoặc IP LAN chạy HTTP thuần (không mã hóa TLS), làm lộ
+  `X-API-Key` / `Bearer` token và file tải qua `GET /api/files/{filename}` trên mạng không tin cậy.
+  Ưu tiên giữ `127.0.0.1` kết hợp SSH tunnel, Tailscale hoặc reverse proxy có TLS.
 - **Port mặc định:** `8765` (đổi được trong tab Webhook).
 - **Bạn phải bật máy chủ.** Mở app → tab **Webhook** → **Start**. Tab này cũng hiển
   thị **API key**, cho đổi host / port / tạo lại key, và có tùy chọn **Tự động bật**
@@ -411,6 +416,8 @@ X-API-Key: <api-key-của-bạn>
 
 CORS đã bật (`Access-Control-Allow-Origin: *`) và có xử lý preflight `OPTIONS`, nên
 client trên trình duyệt cũng dùng được.
+
+> **Lưu ý bảo mật:** Không nhúng API key vào ứng dụng web phía client công khai, và tránh ghi log hoặc chia sẻ các URL chứa tham số `?key=...` (ví dụ `/mcp/setup?key=...`, `/api/setup?key=...`). Đồng thời, `GET /api/files/{filename}` không yêu cầu API key — chỉ bật máy chủ trên `127.0.0.1` hoặc mạng nội bộ tin cậy có kiểm soát truy cập.
 
 ---
 
@@ -2186,11 +2193,13 @@ curl http://127.0.0.1:8765/api/tasks -H "X-API-Key: YOUR_API_KEY"
 ### 10.2 Python (gửi → hỏi → tải)
 
 ```python
-import base64, time, requests
+import base64, os, time, requests
+from urllib.parse import urlparse
 
 BASE = "http://127.0.0.1:8765"
 KEY  = "YOUR_API_KEY"
 H    = {"X-API-Key": KEY, "Content-Type": "application/json"}
+ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm"}
 
 def b64(path):
     ext = "png" if path.lower().endswith(".png") else "jpeg"
@@ -2221,10 +2230,18 @@ urls = generate("image", {
     "upscale": ["2K"],
 })
 
-# Tải về
+# Tải về (kiểm tra cùng origin với BASE và chỉ nhận đuôi file hợp lệ)
+base_p = urlparse(BASE)
 for i, u in enumerate(urls):
+    p = urlparse(u)
+    if (p.scheme, p.netloc) != (base_p.scheme, base_p.netloc):
+        raise ValueError(f"Unexpected download origin: {u}")
+    ext = os.path.splitext(p.path)[1].lower()
+    if ext not in ALLOWED_EXTS:
+        ext = ".bin"
     data = requests.get(u, timeout=120).content   # /api/files không cần key
-    open(f"out_{i}{u[u.rfind('.'):]}" if '.' in u else f"out_{i}.bin", "wb").write(data)
+    with open(f"out_{i}{ext}", "wb") as f:
+        f.write(data)
 
 # Ảnh→Ảnh qua Grok
 grok_urls = generate("grok", {
@@ -2302,10 +2319,17 @@ while ($true) {
   if (((Get-Date) - $t0).TotalSeconds -gt $Timeout) { throw "task $($job.task_id) not finished after $Timeout s" }
 }
 New-Item -ItemType Directory -Force $Out | Out-Null
+$baseUri = [uri]$Base
+$safeName = [System.IO.Path]::GetFileName($Name)
 $i = 0
 foreach ($u in @($s.results)) {
-  $i++; $ext = [System.IO.Path]::GetExtension(([uri]$u).AbsolutePath)
-  $file = Join-Path $Out ($(if (@($s.results).Count -gt 1) { "${Name}_$i" } else { $Name }) + $ext)
+  $fileUri = [uri]$u
+  if ($fileUri.Scheme -ne $baseUri.Scheme -or $fileUri.Authority -ne $baseUri.Authority) {
+    throw "Unexpected download origin: $u"
+  }
+  $i++; $ext = [System.IO.Path]::GetExtension($fileUri.AbsolutePath).ToLowerInvariant()
+  if ($ext -notmatch '^\.(png|jpe?g|webp|gif|mp4|webm)$') { $ext = ".bin" }
+  $file = Join-Path $Out ($(if (@($s.results).Count -gt 1) { "${safeName}_$i" } else { $safeName }) + $ext)
   Invoke-WebRequest -Uri $u -OutFile $file -UseBasicParsing -TimeoutSec 600      # /api/files needs no key
   Write-Host "saved $file"
 }
