@@ -614,3 +614,92 @@ async def test_extract_json_is_error_empty_userinfo_and_preflight_ytdlp_module(
     assert pf["yt_dlp"]["path"] is not None
 
 
+async def test_extract_json_unwraps_agy_164_envelope_and_rejects_poisoned_cache(
+    tmp_path: Path,
+) -> None:
+    # Exact agy CLI 1.6.4 --output-format json shape (includes duration_seconds & future metadata)
+    real_agy_164_stdout = json.dumps(
+        {
+            "conversation_id": "055a398f-db14-4c5f-abbb-1bf03f8120a7",
+            "status": "SUCCESS",
+            "response": '```json\n{"shots": [{"shot_index": 1, "script_vi": "Xin chào"}]}\n```\n',
+            "duration_seconds": 7.16,
+            "num_turns": 1,
+            "usage": {
+                "input_tokens": 10415,
+                "output_tokens": 657,
+                "thinking_tokens": 616,
+                "cache_read_tokens": 8113,
+                "total_tokens": 11072,
+            },
+            "future_cli_field": "should-never-break-unwrapping",
+        }
+    )
+    unwrapped = extract_json_object(real_agy_164_stdout)
+    assert "shots" in unwrapped
+    assert unwrapped["shots"][0]["script_vi"] == "Xin chào"
+
+    # Preceding diagnostic lines on stdout before final JSON envelope
+    noisy_stdout = "Loaded workspace skills\n" + real_agy_164_stdout
+    assert "shots" in extract_json_object(noisy_stdout)
+
+    # structured_output envelope returns object directly
+    structured_stdout = json.dumps(
+        {
+            "conversation_id": "4e502687-290c-4030-b908-5ed6c68fa5dc",
+            "status": "SUCCESS",
+            "response": '{"shots":[{"shot_index":1}]}',
+            "structured_output": {"shots": [{"shot_index": 1}]},
+            "duration_seconds": 4.45,
+            "num_turns": 1,
+        }
+    )
+    assert extract_json_object(structured_stdout) == {"shots": [{"shot_index": 1}]}
+
+    # Non-SUCCESS agy envelope raises AgyError cleanly
+    err_envelope = json.dumps(
+        {
+            "conversation_id": "",
+            "status": "ERROR",
+            "response": "",
+            "error": "invalid model selection",
+            "duration_seconds": 0,
+            "num_turns": 0,
+        }
+    )
+    with pytest.raises(AgyError, match="invalid model"):
+        extract_json_object(err_envelope)
+
+    # Envelope whose response is plain non-JSON text must raise AgyError (never return raw envelope!)
+    plain_text_envelope = json.dumps(
+        {
+            "conversation_id": "abc-123",
+            "status": "SUCCESS",
+            "response": "Sorry, I could not open the video file.",
+            "duration_seconds": 2.1,
+            "num_turns": 1,
+        }
+    )
+    with pytest.raises(AgyError):
+        extract_json_object(plain_text_envelope)
+
+    # Poisoned cache file storing a raw agy envelope must be ignored and recomputed
+    cache_dir = tmp_path / "agy_cache"
+    calls = 0
+
+    def runner(cmd: list[str], cwd: Path | None = None, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(cmd, 0, stdout=real_agy_164_stdout, stderr="")
+
+    client = AgyClient(cache_dir=cache_dir, runner=runner)
+    key = client._compute_cache_key("Plan shots", [])
+    poisoned_file = cache_dir / f"{key}.json"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    poisoned_file.write_text(real_agy_164_stdout, encoding="utf-8")
+
+    result = await client.ask_json("Plan shots")
+    assert calls == 1
+    assert "shots" in result
+
+

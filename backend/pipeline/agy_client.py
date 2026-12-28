@@ -40,6 +40,7 @@ _ENVELOPE_KEYS = frozenset(
         "session_id",
         "conversation_id",
         "duration_ms",
+        "duration_seconds",
         "usage",
         "stats",
         "type",
@@ -48,10 +49,32 @@ _ENVELOPE_KEYS = frozenset(
         "is_error",
         "num_turns",
         "total_cost_usd",
+        "structured_output",
+        "json_schema",
+        "error",
+    }
+)
+
+_ENVELOPE_META_KEYS = frozenset(
+    {
+        "conversation_id",
+        "session_id",
+        "duration_seconds",
+        "duration_ms",
+        "num_turns",
+        "usage",
+        "stats",
+        "subtype",
+        "total_cost_usd",
+        "is_error",
+        "structured_output",
+        "json_schema",
     }
 )
 
 _ENVELOPE_TEXT_FIELDS = ("response", "result", "output", "content", "text")
+_OK_ENVELOPE_STATUSES = frozenset({"SUCCESS", "OK"})
+_CACHE_SCHEMA_VERSION = b"agy_cache_v2\0"
 
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -76,6 +99,31 @@ def _try_parse_dict(text: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+def _is_agy_envelope(obj: dict[str, Any]) -> bool:
+    """Detect whether a parsed dict is an agy CLI JSON envelope rather than model JSON."""
+    keys = set(obj.keys())
+    if not keys:
+        return False
+    has_text_field = any(isinstance(obj.get(k), str) for k in _ENVELOPE_TEXT_FIELDS)
+    has_structured = isinstance(obj.get("structured_output"), dict)
+    has_meta = bool(keys & _ENVELOPE_META_KEYS)
+    if obj.get("is_error") is True:
+        return True
+    if has_structured and (has_meta or "status" in keys):
+        return True
+    if has_text_field and has_meta:
+        return True
+    if (
+        isinstance(obj.get("status"), str)
+        and ("error" in keys or has_text_field)
+        and (has_meta or keys.issubset(_ENVELOPE_KEYS))
+    ):
+        return True
+    if keys.issubset(_ENVELOPE_KEYS) and (has_text_field or has_structured):
+        return True
+    return False
 
 
 def _extract_from_text(text: str) -> dict[str, Any] | None:
@@ -110,36 +158,77 @@ def _extract_from_text(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _unwrap_agy_envelope(direct: dict[str, Any]) -> dict[str, Any]:
+    """Validate and unwrap an agy CLI JSON envelope into the inner model JSON dict."""
+    if direct.get("is_error") is True:
+        msg = ""
+        for field in ("error", "result", "message", "response"):
+            val = direct.get(field)
+            if isinstance(val, str) and val.strip():
+                msg = val.strip()
+                break
+        msg = msg or "agy CLI returned is_error=true"
+        raise AgyError(msg[:400], signed_out=_is_auth_error(msg))
+
+    if _is_agy_envelope(direct):
+        status_val = direct.get("status")
+        if isinstance(status_val, str) and status_val.strip():
+            if status_val.strip().upper() not in _OK_ENVELOPE_STATUSES:
+                msg = ""
+                for field in ("error", "result", "message", "response"):
+                    val = direct.get(field)
+                    if isinstance(val, str) and val.strip():
+                        msg = val.strip()
+                        break
+                msg = msg or f"agy CLI returned status={status_val}"
+                raise AgyError(msg[:400], signed_out=_is_auth_error(msg))
+
+        structured = direct.get("structured_output")
+        if isinstance(structured, dict):
+            return structured
+
+        first_text = ""
+        for field in _ENVELOPE_TEXT_FIELDS:
+            inner = direct.get(field)
+            if isinstance(inner, str):
+                if not first_text and inner.strip():
+                    first_text = inner.strip()
+                unwrapped = _extract_from_text(inner)
+                if unwrapped is not None:
+                    return unwrapped
+
+        snippet = first_text.replace("\n", " ")[:240]
+        raise AgyError(
+            f"agy response did not contain a JSON object: {snippet or '(empty response)'}",
+            signed_out=_is_auth_error(first_text),
+        )
+
+    return direct
+
+
 def extract_json_object(raw: str) -> dict[str, Any]:
     """Extract a JSON object from raw agy CLI stdout or wrapped LLM text."""
     if not isinstance(raw, str) or not raw.strip():
         raise AgyError("Empty response from agy CLI")
 
-    direct = _try_parse_dict(raw.strip())
+    stripped = raw.strip()
+    direct = _try_parse_dict(stripped)
+    if direct is None:
+        # agy may emit diagnostic lines before printing the final JSON envelope line.
+        for line in reversed(stripped.splitlines()):
+            cand = _try_parse_dict(line.strip())
+            if cand is not None and _is_agy_envelope(cand):
+                direct = cand
+                break
+
     if direct is not None:
-        if direct.get("is_error") is True:
-            msg = ""
-            for field in ("result", "error", "message"):
-                val = direct.get(field)
-                if isinstance(val, str) and val.strip():
-                    msg = val.strip()
-                    break
-            msg = msg or "agy CLI returned is_error=true"
-            raise AgyError(msg[:400], signed_out=_is_auth_error(msg))
-        if set(direct.keys()).issubset(_ENVELOPE_KEYS):
-            for field in _ENVELOPE_TEXT_FIELDS:
-                inner = direct.get(field)
-                if isinstance(inner, str):
-                    unwrapped = _extract_from_text(inner)
-                    if unwrapped is not None:
-                        return unwrapped
-        return direct
+        return _unwrap_agy_envelope(direct)
 
     extracted = _extract_from_text(raw)
     if extracted is not None:
-        return extracted
+        return _unwrap_agy_envelope(extracted) if _is_agy_envelope(extracted) else extracted
 
-    snippet = raw.strip().replace("\n", " ")[:240]
+    snippet = stripped.replace("\n", " ")[:240]
     raise AgyError(f"Could not extract JSON object from agy response: {snippet}")
 
 
@@ -158,7 +247,9 @@ def _read_cache(cache_file: Path) -> dict[str, Any] | None:
         data = json.loads(cache_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict) or _is_agy_envelope(data):
+        return None
+    return data
 
 
 def _write_cache(cache_file: Path, payload: dict[str, Any]) -> None:
@@ -211,6 +302,7 @@ class AgyClient:
         self, prompt: str, media: list[tuple[Path, str]]
     ) -> str:
         hasher = hashlib.sha1()
+        hasher.update(_CACHE_SCHEMA_VERSION)
         hasher.update(prompt.encode("utf-8"))
         hasher.update(b"\0")
         hasher.update(self.model.strip().encode("utf-8"))

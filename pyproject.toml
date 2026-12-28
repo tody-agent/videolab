@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "videolab-studio"
-version = "0.1.0"
+version = "0.1.1"
 description = "VideoLab — Local TikTok Affiliate Video Studio using gflow-cli, agy CLI, edge-tts, and FFmpeg"
 requires-python = ">=3.12"
 dependencies = [
