@@ -852,15 +852,22 @@ class Database:
 
         values.append(run_id)
         with self._lock:
-            cursor = self._conn.execute(
-                f"UPDATE runs SET {', '.join(assignments)} WHERE id = ?",
-                values,
-            )
-            self._conn.commit()
-            if cursor.rowcount == 0:
-                raise KeyError(f"Run not found: {run_id}")
-            row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
-        return self._row_to_run(row)
+            try:
+                cursor = self._conn.execute(
+                    f"UPDATE runs SET {', '.join(assignments)} WHERE id = ?",
+                    values,
+                )
+                if cursor.rowcount == 0:
+                    raise KeyError(f"Run not found: {run_id}")
+                row = self._conn.execute(
+                    "SELECT * FROM runs WHERE id = ?", (run_id,)
+                ).fetchone()
+                result = self._row_to_run(row)
+                self._conn.commit()
+                return result
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def list_recent_runs(self, limit: int = 10) -> list[RunRecord]:
         with self._lock:
@@ -985,18 +992,23 @@ class Database:
 
         values.extend([run_id, shot_index])
         with self._lock:
-            cursor = self._conn.execute(
-                f"UPDATE shots SET {', '.join(assignments)} WHERE run_id = ? AND shot_index = ?",
-                values,
-            )
-            self._conn.commit()
-            if cursor.rowcount == 0:
-                raise KeyError(f"Shot not found: run_id={run_id}, shot_index={shot_index}")
-            row = self._conn.execute(
-                "SELECT * FROM shots WHERE run_id = ? AND shot_index = ?",
-                (run_id, shot_index),
-            ).fetchone()
-        return self._row_to_shot(row)
+            try:
+                cursor = self._conn.execute(
+                    f"UPDATE shots SET {', '.join(assignments)} WHERE run_id = ? AND shot_index = ?",
+                    values,
+                )
+                if cursor.rowcount == 0:
+                    raise KeyError(f"Shot not found: run_id={run_id}, shot_index={shot_index}")
+                row = self._conn.execute(
+                    "SELECT * FROM shots WHERE run_id = ? AND shot_index = ?",
+                    (run_id, shot_index),
+                ).fetchone()
+                result = self._row_to_shot(row)
+                self._conn.commit()
+                return result
+            except Exception:
+                self._conn.rollback()
+                raise
 
     # ------------------------------------------------------------------
     # Characters

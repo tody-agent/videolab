@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
+from pydantic import ValidationError
 
 from backend.config import load_config
 from backend.db import Database
@@ -383,3 +384,77 @@ def test_characters_crud_settings_and_thread_safety(tmp_path: Path) -> None:
             ids = list(pool.map(worker, range(12)))
         assert len(set(ids)) == 12
         assert len(db.list_recent_runs(limit=20)) == 12
+
+
+def test_invalid_updates_rollback_without_corrupting_rows(tmp_path: Path) -> None:
+    with Database(tmp_path / "db.sqlite", seed_defaults=False) as db:
+        run = db.create_run(
+            {
+                "source_url": "https://www.tiktok.com/@shop/video/safe",
+                "status": "queued",
+                "step": 1,
+                "custom_product_photos": ["/tmp/p1.png"],
+                "product_lock": ProductLockSpec(
+                    category="Mỹ phẩm",
+                    product_name="Serum Gốc",
+                ),
+            }
+        )
+        db.upsert_shots(
+            run.id,
+            [
+                ShotSpec(
+                    shot_index=0,
+                    duration_sec=4.0,
+                    script_vi="Lời thoại ban đầu",
+                    qa1_result=QaStage1Result(
+                        passed=True,
+                        product_identity=95.0,
+                        label_text_legibility=90.0,
+                        scale_accuracy=94.0,
+                    ),
+                )
+            ],
+        )
+
+        # Invalid enum / JSON shapes / unknown field on update_run must roll back
+        for bad_kwargs in (
+            {"status": "invalid"},
+            {"custom_product_photos": "not-a-list"},
+            {"product_lock": {"estimated_dimensions_cm": "not-a-dict"}},
+            {"qa2_result": {"retry_route": "unknown_route"}},
+        ):
+            with pytest.raises(ValidationError):
+                db.update_run(run.id, **bad_kwargs)
+
+        with pytest.raises(ValueError, match="Unknown run field"):
+            db.update_run(run.id, nonexistent_col="x")
+
+        persisted_run = db.get_run(run.id)
+        assert persisted_run is not None
+        assert persisted_run.status == "queued"
+        assert persisted_run.custom_product_photos == ["/tmp/p1.png"]
+        assert persisted_run.product_lock is not None
+        assert persisted_run.product_lock.product_name == "Serum Gốc"
+        assert persisted_run.qa2_result is None
+        assert [r.id for r in db.list_recent_runs(limit=5)] == [run.id]
+
+        # Malformed qa1_result / scalar type / unknown field on update_shot must roll back
+        for bad_shot_kwargs in (
+            {"qa1_result": {"product_identity": "not-a-float"}},
+            {"qa1_result": "not-an-object"},
+            {"duration_sec": "oops"},
+        ):
+            with pytest.raises(ValidationError):
+                db.update_shot(run.id, 0, **bad_shot_kwargs)
+
+        with pytest.raises(ValueError, match="Unknown shot field"):
+            db.update_shot(run.id, 0, nonexistent_col="x")
+
+        shots = db.get_shots(run.id)
+        assert len(shots) == 1
+        assert shots[0].script_vi == "Lời thoại ban đầu"
+        assert shots[0].duration_sec == 4.0
+        assert shots[0].qa1_result is not None
+        assert shots[0].qa1_result.product_identity == 95.0
+
