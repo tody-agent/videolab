@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,12 @@ TEMPORAL_CONSISTENCY_THRESHOLD = 85.0
 
 _SRT_INDEX_RE = re.compile(r"^\d+$")
 _SRT_TIME_RE = re.compile(r"\d{2}:\d{2}:\d{2},\d{3}\s*-->\s*\d{2}:\d{2}:\d{2},\d{3}")
+_PLACEHOLDERS = frozenset({"", "none", "n/a", "na", "null", "-"})
+
+
+def _clean_non_placeholder(value: Any) -> str:
+    text = str(value or "").strip()
+    return "" if text.lower() in _PLACEHOLDERS else text
 
 
 def _to_score(value: Any, default: float = 0.0) -> float:
@@ -25,6 +32,8 @@ def _to_score(value: Any, default: float = 0.0) -> float:
         num = float(value)
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(num):
+        return default
     return max(0.0, min(100.0, round(num, 2)))
 
 
@@ -32,12 +41,14 @@ def _to_bool(value: Any, default: bool) -> bool:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return default
         return bool(value)
     if isinstance(value, str):
         lowered = value.strip().lower()
-        if lowered in {"true", "yes", "1", "pass", "clean"}:
+        if lowered in {"true", "yes", "1", "pass", "clean", "ok"}:
             return True
-        if lowered in {"false", "no", "0", "fail", "dirty"}:
+        if lowered in {"false", "no", "0", "fail", "dirty", "unsafe", "violation"}:
             return False
     return default
 
@@ -126,8 +137,8 @@ def _evaluate_stage1(raw: dict[str, Any], shot: ShotSpec) -> QaStage1Result:
 
     product_identity = _to_score(raw.get("product_identity"), default=0.0)
     scale_accuracy = _to_score(raw.get("scale_accuracy"), default=0.0)
-    anatomy_ok = _to_bool(raw.get("anatomy_and_artifacts"), default=True)
-    policy_clean = _to_bool(raw.get("policy_visual_clean"), default=True)
+    anatomy_ok = _to_bool(raw.get("anatomy_and_artifacts"), default=False)
+    policy_clean = _to_bool(raw.get("policy_visual_clean"), default=False)
 
     failed_checks: list[str] = []
     if product_identity < PRODUCT_IDENTITY_THRESHOLD:
@@ -152,15 +163,15 @@ def _evaluate_stage1(raw: dict[str, Any], shot: ShotSpec) -> QaStage1Result:
             anatomy_and_artifacts=True,
             policy_visual_clean=True,
             failure_type="",
-            notes_vi=str(raw.get("notes_vi") or "").strip() or _default_stage1_notes_vi([]),
+            notes_vi=_clean_non_placeholder(raw.get("notes_vi")) or _default_stage1_notes_vi([]),
             patch_instruction="",
         )
 
-    failure_type = str(raw.get("failure_type") or "").strip() or failed_checks[0]
-    patch_instruction = str(raw.get("patch_instruction") or "").strip() or _default_stage1_patch(
+    failure_type = _clean_non_placeholder(raw.get("failure_type")) or failed_checks[0]
+    patch_instruction = _clean_non_placeholder(raw.get("patch_instruction")) or _default_stage1_patch(
         failed_checks
     )
-    notes_vi = str(raw.get("notes_vi") or "").strip() or _default_stage1_notes_vi(failed_checks)
+    notes_vi = _clean_non_placeholder(raw.get("notes_vi")) or _default_stage1_notes_vi(failed_checks)
 
     return QaStage1Result(
         passed=False,
@@ -272,22 +283,22 @@ def _evaluate_stage2(raw: dict[str, Any], srt_text: str) -> QaStage2Result:
     hard_violations = [v for v in violations if v.severity == "hard"]
     warning_violations = [v for v in violations if v.severity == "warning"]
 
-    raw_audio_clean = _to_bool(raw.get("audio_policy_clean"), default=True)
+    raw_audio_clean = _to_bool(raw.get("audio_policy_clean"), default=False)
     audio_policy_clean = (len(hard_violations) == 0) and raw_audio_clean
 
-    watermark_free = _to_bool(raw.get("watermark_free"), default=True)
-    watermark_location = str(
-        raw.get("watermark_location") or raw.get("watermark_type") or ""
-    ).strip().lower()
-    raw_route = str(raw.get("retry_route") or "").strip().lower()
+    watermark_free = _to_bool(raw.get("watermark_free"), default=False)
+    watermark_location = _clean_non_placeholder(
+        raw.get("watermark_location") or raw.get("watermark_type")
+    ).lower()
+    raw_route = _clean_non_placeholder(raw.get("retry_route")).lower()
 
-    temporal_ok = _to_bool(raw.get("temporal_product_consistency"), default=True)
+    temporal_ok = _to_bool(raw.get("temporal_product_consistency"), default=False)
     if "temporal_consistency" in raw and raw.get("temporal_consistency") is not None:
-        if _to_score(raw.get("temporal_consistency"), default=100.0) < TEMPORAL_CONSISTENCY_THRESHOLD:
+        if _to_score(raw.get("temporal_consistency"), default=0.0) < TEMPORAL_CONSISTENCY_THRESHOLD:
             temporal_ok = False
     motion_artifacts = _to_bool(raw.get("motion_artifacts"), default=False)
     visual_flow_ok = _to_bool(raw.get("visual_flow_and_pacing"), default=True)
-    visual_policy_note = str(raw.get("visual_policy_note") or "").strip()
+    visual_policy_note = _clean_non_placeholder(raw.get("visual_policy_note"))
 
     issues_vi: list[str] = []
     for v in hard_violations:

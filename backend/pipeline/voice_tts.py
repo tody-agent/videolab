@@ -116,8 +116,8 @@ def _transcode_audio(src: Path, dst: Path) -> None:
         "-i",
         str(src),
     ]
-    if suffix == ".wav":
-        cmd.extend(["-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le"])
+    if suffix in {".wav", ""}:
+        cmd.extend(["-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", "-f", "wav"])
     elif suffix == ".mp3":
         cmd.extend(["-ar", "44100", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "128k"])
     else:

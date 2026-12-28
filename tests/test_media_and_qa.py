@@ -493,3 +493,155 @@ async def test_qa_stage2_routing_and_hard_block(tmp_path: Path) -> None:
     assert res_clean.hard_blocked is False
     assert res_clean.has_soft_warnings is False
     assert res_clean.retry_route == "none"
+
+
+async def test_qa_stage1_fails_closed_on_non_finite_scores_and_placeholders(tmp_path: Path) -> None:
+    frame_img = tmp_path / "shot_00.png"
+    frame_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    product_lock = ProductLockSpec(product_name="Serum C10", exact_label_text=["SERUM C10"])
+    shot = ShotSpec(shot_index=0, label_visible=True)
+
+    agy_bad = AgyClient(
+        responder=lambda _p, _m: {
+            "passed": True,
+            "product_identity": "NaN",
+            "label_text_legibility": "inf",
+            "scale_accuracy": "NaN",
+            "anatomy_and_artifacts": "unsafe",
+            "policy_visual_clean": None,
+            "failure_type": "none",
+            "patch_instruction": "N/A",
+            "notes_vi": "-",
+        }
+    )
+    res = await audit_frame_stage1(frame_img, product_lock, shot, agy_bad)
+    assert res.passed is False
+    assert res.product_identity == 0.0
+    assert res.label_text_legibility == 0.0
+    assert res.scale_accuracy == 0.0
+    assert res.anatomy_and_artifacts is False
+    assert res.policy_visual_clean is False
+    assert res.failure_type == "product_identity"
+    assert res.failure_type.lower() not in {"", "none", "n/a", "na", "null", "-"}
+    assert res.patch_instruction.strip() != ""
+    assert res.patch_instruction.lower() not in {"", "none", "n/a", "na", "null", "-"}
+    assert res.notes_vi.strip() not in {"", "none", "n/a", "na", "null", "-"}
+
+    agy_nan_bool = AgyClient(
+        responder=lambda _p, _m: {
+            "product_identity": 95,
+            "label_text_legibility": 92,
+            "scale_accuracy": 95,
+            "anatomy_and_artifacts": float("nan"),
+            "policy_visual_clean": "unrecognized_state",
+        }
+    )
+    res_nan = await audit_frame_stage1(frame_img, product_lock, shot, agy_nan_bool)
+    assert res_nan.passed is False
+    assert res_nan.anatomy_and_artifacts is False
+    assert res_nan.policy_visual_clean is False
+
+
+def test_qa_stage2_fails_closed_on_missing_or_malformed_flags() -> None:
+    clean_srt = "1\n00:00:00,000 --> 00:00:02,000\nSerum dịu nhẹ cho da.\n"
+
+    res_empty = _evaluate_stage2({}, clean_srt)
+    assert res_empty.passed is False
+    assert res_empty.hard_blocked is True
+    assert res_empty.audio_policy_clean is False
+    assert res_empty.watermark_free is False
+    assert res_empty.temporal_product_consistency is False
+    assert res_empty.retry_route == "audio_policy"
+
+    res_malformed = _evaluate_stage2(
+        {
+            "audio_policy_clean": "violation",
+            "watermark_free": "NaN",
+            "temporal_product_consistency": "maybe",
+        },
+        clean_srt,
+    )
+    assert res_malformed.passed is False
+    assert res_malformed.hard_blocked is True
+    assert res_malformed.audio_policy_clean is False
+    assert res_malformed.watermark_free is False
+    assert res_malformed.temporal_product_consistency is False
+    assert res_malformed.retry_route == "audio_policy"
+
+    res_nan_temporal = _evaluate_stage2(
+        {
+            "audio_policy_clean": "ok",
+            "watermark_free": True,
+            "temporal_product_consistency": True,
+            "temporal_consistency": "NaN",
+        },
+        clean_srt,
+    )
+    assert res_nan_temporal.passed is False
+    assert res_nan_temporal.hard_blocked is False
+    assert res_nan_temporal.has_soft_warnings is True
+    assert res_nan_temporal.temporal_product_consistency is False
+    assert res_nan_temporal.retry_route == "motion_morph"
+
+    res_placeholder_note = _evaluate_stage2(
+        {
+            "audio_policy_clean": True,
+            "watermark_free": True,
+            "temporal_product_consistency": True,
+            "visual_policy_note": "N/A",
+        },
+        clean_srt,
+    )
+    assert res_placeholder_note.passed is True
+    assert res_placeholder_note.has_soft_warnings is False
+    assert res_placeholder_note.retry_route == "none"
+
+
+async def test_synthesize_shot_tts_extensionless_path_preserves_live_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import backend.pipeline.voice_tts as voice_tts_mod
+
+    sample_wav = _make_tone_wav(tmp_path / "source.wav", duration_sec=0.8, freq=440.0)
+    sample_mp3 = tmp_path / "source.mp3"
+    subprocess.run(
+        [
+            shutil.which("ffmpeg"),
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(sample_wav),
+            "-c:a",
+            "libmp3lame",
+            str(sample_mp3),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    expected_dur = probe_audio_duration(sample_mp3)
+
+    class _MockCommunicate:
+        def __init__(self, text: str, voice: str) -> None:
+            self.text = text
+            self.voice = voice
+
+        async def save(self, path: str) -> None:
+            shutil.copy2(sample_mp3, path)
+
+    def _forbid_fallback(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("fallback WAV synthesizer must not be triggered for extensionless live TTS")
+
+    monkeypatch.setattr(voice_tts_mod.edge_tts, "Communicate", _MockCommunicate)
+    monkeypatch.setattr(voice_tts_mod, "_synthesize_fallback_audio", _forbid_fallback)
+
+    out_no_ext = tmp_path / "tts_no_extension"
+    measured = await synthesize_shot_tts("Chào bạn, xem nhãn chai nhé.", out_no_ext, demo_mode=False)
+    assert out_no_ext.is_file()
+    assert abs(measured - expected_dur) < 0.08
+    info = _ffprobe_json(out_no_ext)
+    assert info["format"]["format_name"] == "wav"
+
