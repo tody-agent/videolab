@@ -916,6 +916,8 @@ def create_app(
     @app.post("/api/runs/{run_id}/export")
     async def export_run(run_id: str, body: ExportRequest | None = None) -> dict[str, Any]:
         _validate_identifier(run_id, "run_id")
+        if database.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail="Run not found")
         req = body or ExportRequest()
         async with orch.get_run_lock(run_id):
             run = database.get_run(run_id)
@@ -956,10 +958,11 @@ def create_app(
 
             delta = 0
             if not run.exported:
-                target_formula_id = run.pinned_formula_id or run.learned_formula_id
-                if target_formula_id:
-                    database.award_formula_score(target_formula_id, delta=2, first_try_qa=False)
-                    delta = 2
+                if run.win_score_awarded < 2:
+                    target_formula_id = run.pinned_formula_id or run.learned_formula_id
+                    if target_formula_id:
+                        database.award_formula_score(target_formula_id, delta=2, first_try_qa=False)
+                        delta = 2
                 database.update_run(
                     run_id,
                     exported=True,

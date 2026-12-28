@@ -1469,3 +1469,159 @@ async def test_step4_regenerate_preserves_prior_video_on_qa1_fail_and_resets_exp
         db.close()
 
 
+async def test_reexport_after_step4_regenerate_does_not_double_award_and_missing_export_skips_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.pipeline import voice_tts
+
+    async def pass_qa1(*args: Any, **kwargs: Any) -> QaStage1Result:
+        return QaStage1Result(
+            passed=True,
+            product_identity=96.0,
+            label_visible=True,
+            label_text_legibility=94.0,
+            scale_accuracy=95.0,
+        )
+
+    async def pass_qa2(*args: Any, **kwargs: Any) -> QaStage2Result:
+        return QaStage2Result(
+            passed=True,
+            temporal_product_consistency=True,
+            audio_policy_clean=True,
+            watermark_free=True,
+            visual_flow_and_pacing=True,
+            retry_route="none",
+            hard_blocked=False,
+            has_soft_warnings=False,
+        )
+
+    def fast_asm(clips, tts_files, scripts, out_mp4, out_srt, out_ass, bgm_path=None, bgm_volume=0.14):
+        Path(out_mp4).write_bytes(b"regen-final-mp4")
+        Path(out_srt).write_text("1\n00:00:00,000 --> 00:00:02,000\nĐã sửa\n", encoding="utf-8")
+        Path(out_ass).write_text("[Script Info]\n", encoding="utf-8")
+        return {"duration_sec": 3.0}
+
+    monkeypatch.setattr(qa_auditor, "audit_frame_stage1", pass_qa1)
+    monkeypatch.setattr(qa_auditor, "audit_video_stage2", pass_qa2)
+    monkeypatch.setattr(assembler, "assemble_final_video", fast_asm)
+
+    class FastGflow(gflow_runner.GflowRunner):
+        async def generate_image_i2i(self, *args: Any, **kwargs: Any) -> Path:
+            out_file = Path(kwargs["out_file"])
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_bytes(_make_png_bytes((200, 180, 160)))
+            return out_file
+
+        async def generate_video_i2v(self, *args: Any, **kwargs: Any) -> Path:
+            out_file = Path(kwargs["out_file"])
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_bytes(b"clip")
+            return out_file
+
+    cfg, db, orch, app = _make_test_env(tmp_path, gflow=FastGflow(demo_mode=True))
+    try:
+        formula = db.list_trend_formulas()[0]
+        base_score = formula.win_score
+
+        async def _seed_run(run_id: str, initial_score: int) -> None:
+            rdir = cfg.runs_dir / run_id
+            for sub in ("frames", "tts", "clips", "output"):
+                (rdir / sub).mkdir(parents=True, exist_ok=True)
+            frame = rdir / "frames" / "shot_00.png"
+            frame.write_bytes(_make_png_bytes())
+            tts = rdir / "tts" / "shot_00.wav"
+            await voice_tts.synthesize_shot_tts("Ban đầu", tts, demo_mode=True)
+            clip = rdir / "clips" / "shot_00.mp4"
+            clip.write_bytes(b"old-clip")
+            mp4 = rdir / "output" / "final.mp4"
+            mp4.write_bytes(b"old-final-mp4")
+            srt = rdir / "output" / "subtitles.srt"
+            srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nBan đầu\n", encoding="utf-8")
+            ass = rdir / "output" / "subtitles.ass"
+            ass.write_text("[Script Info]\n", encoding="utf-8")
+            db.create_run(
+                {
+                    "id": run_id,
+                    "source_url": f"https://www.tiktok.com/@shop/video/{run_id}",
+                    "learned_formula_id": formula.id,
+                    "product_lock": ProductLockSpec(category="Mỹ phẩm", product_name="Serum Reexport"),
+                    "status": "completed",
+                    "step": 4,
+                    "run_mode": "demo",
+                    "win_score_awarded": initial_score,
+                    "output_mp4": str(mp4),
+                    "output_srt": str(srt),
+                    "output_ass": str(ass),
+                }
+            )
+            db.upsert_shots(
+                run_id,
+                [
+                    ShotSpec(
+                        shot_index=0,
+                        duration_sec=3.0,
+                        script_vi="Ban đầu",
+                        frame_path=str(frame),
+                        tts_path=str(tts),
+                        clip_path=str(clip),
+                        status="completed",
+                    )
+                ],
+            )
+
+        await _seed_run("run_reexp_clean", initial_score=1)
+        await _seed_run("run_reexp_demo", initial_score=0)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Nonexistent run must 404 without allocating a lock entry
+            missing = await client.post("/api/runs/run_never_existed/export", json={})
+            assert missing.status_code == 404
+            assert "run_never_existed" not in orch._run_locks
+
+            # Clean run: win_score_awarded=1 -> export (+2 => 3) -> regen (exported=False, still 3) -> re-export (+0 => 3)
+            e1 = await client.post("/api/runs/run_reexp_clean/export", json={"allow_warning": False})
+            assert e1.status_code == 200 and e1.json()["win_score_delta"] == 2
+            assert db.get_run("run_reexp_clean").win_score_awarded == 3
+            assert db.get_trend_formula(formula.id).win_score == base_score + 2
+
+            reg1 = await client.post(
+                "/api/runs/run_reexp_clean/shots/0/regenerate",
+                json={"script_vi": "Câu đã chỉnh"},
+            )
+            assert reg1.status_code == 200
+            assert reg1.json()["exported"] is False
+            assert reg1.json()["win_score_awarded"] == 3
+
+            e2 = await client.post("/api/runs/run_reexp_clean/export", json={"allow_warning": False})
+            assert e2.status_code == 200 and e2.json()["win_score_delta"] == 0
+            assert db.get_run("run_reexp_clean").exported is True
+            assert db.get_run("run_reexp_clean").win_score_awarded == 3
+            assert db.get_trend_formula(formula.id).win_score == base_score + 2
+
+            # Demo run: win_score_awarded=0 -> export (+2 => 2) -> regen (exported=False, still 2) -> re-export (+0 => 2)
+            d1 = await client.post("/api/runs/run_reexp_demo/export", json={"allow_warning": False})
+            assert d1.status_code == 200 and d1.json()["win_score_delta"] == 2
+            assert db.get_run("run_reexp_demo").win_score_awarded == 2
+            assert db.get_trend_formula(formula.id).win_score == base_score + 4
+
+            reg2 = await client.post(
+                "/api/runs/run_reexp_demo/shots/0/regenerate",
+                json={"script_vi": "Câu demo đã chỉnh"},
+            )
+            assert reg2.status_code == 200
+            assert reg2.json()["exported"] is False
+            assert reg2.json()["win_score_awarded"] == 2
+
+            d2 = await client.post("/api/runs/run_reexp_demo/export", json={"allow_warning": False})
+            assert d2.status_code == 200 and d2.json()["win_score_delta"] == 0
+            assert db.get_run("run_reexp_demo").exported is True
+            assert db.get_run("run_reexp_demo").win_score_awarded == 2
+            assert db.get_trend_formula(formula.id).win_score == base_score + 4
+
+            await orch.shutdown()
+    finally:
+        db.close()
+
+
+
