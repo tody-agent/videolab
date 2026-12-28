@@ -368,15 +368,19 @@ async def test_resolve_character_refs_modes(tmp_path: Path) -> None:
             persona_hint="Vietnamese female skincare reviewer",
         )
         assert len(calls) == 1
+        seed_path = run_dir / "char_seed.png"
+        assert seed_path.is_file()
+        assert calls[0]["refs"] == [seed_path]
         assert synth_refs == [run_dir / "synth_char.png"]
         assert synth_refs[0].is_file()
         assert synth_desc != ""
 
-        # Also works seamlessly with real GflowRunner(demo_mode=True)
+        # Also works seamlessly with real GflowRunner(demo_mode=True) using portrait silhouette seed
         real_demo_gflow = GflowRunner(demo_mode=True)
+        demo_char_dir = tmp_path / "run_char_real_demo"
         demo_refs, _ = await resolve_character_refs(
             mode="auto_synth",
-            run_dir=tmp_path / "run_char_real_demo",
+            run_dir=demo_char_dir,
             db=db,
             gflow=real_demo_gflow,
             project_id="demo-proj-1",
@@ -384,6 +388,7 @@ async def test_resolve_character_refs_modes(tmp_path: Path) -> None:
         assert len(demo_refs) == 1
         assert demo_refs[0].name == "synth_char.png"
         assert demo_refs[0].is_file()
+        assert (demo_char_dir / "char_seed.png").is_file()
 
         # 3. saved character id -> [face_path, body_path]
         face_path = _make_png(tmp_path / "chars" / "mai_face.png", (240, 210, 200))
@@ -546,7 +551,7 @@ async def test_script_planner_veo_lite_caps_narration_and_sanitizes_policy() -> 
                     },
                     {
                         "shot_index": 2,
-                        "duration_sec": 8.0,
+                        "duration_sec": 3.5,
                         "beat_role": "Texture",
                         "camera_angle": "Macro giọt trên mu bàn tay",
                         "label_visible": False,
@@ -601,10 +606,15 @@ async def test_script_planner_veo_lite_caps_narration_and_sanitizes_policy() -> 
         assert shot.estimated_duration_sec <= 7.5, (
             f"Shot {shot.shot_index} exceeded veo-lite 7.5s cap: {shot.estimated_duration_sec}"
         )
+        assert shot.duration_sec >= shot.estimated_duration_sec, (
+            f"Shot {shot.shot_index} duration {shot.duration_sec} shorter than estimate {shot.estimated_duration_sec}"
+        )
         assert shot.duration_sec <= 7.5
         assert check_text_policy(shot.script_vi) == [], (
             f"Shot {shot.shot_index} still has policy violation: {shot.script_vi}"
         )
+    # Shot 2 requested 3.5s for a ~5.56s line; verify it was raised to cover speech.
+    assert shots[1].duration_sec > 5.0
 
     # Demo mode emits 4 crisp serum affiliate shots cleanly grounded & policy-safe
     demo_shots = await plan_script(

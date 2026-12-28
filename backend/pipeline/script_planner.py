@@ -287,7 +287,7 @@ def _enforce_policy_and_durations(shots: list[ShotSpec], video_model: str) -> li
             shot.estimated_duration_sec = min(VEO_LITE_MAX_DURATION_SEC, est)
             raw_dur = float(shot.duration_sec or shot.estimated_duration_sec)
             shot.duration_sec = round(
-                min(VEO_LITE_MAX_DURATION_SEC, max(OMNI_MIN_DURATION_SEC, min(raw_dur, max(est, 3.0)))),
+                min(VEO_LITE_MAX_DURATION_SEC, max(OMNI_MIN_DURATION_SEC, raw_dur, est)),
                 2,
             )
         else:

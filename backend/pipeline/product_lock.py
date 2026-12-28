@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 from backend.db import Database
 from backend.models import ProductLockSpec
@@ -354,9 +354,30 @@ async def build_product_lock(
 
 
 def _create_neutral_seed_png(path: Path) -> Path:
-    """Create a neutral studio portrait seed image when live gflow i2i requires a local --ref."""
+    """Create a neutral studio portrait silhouette seed image for auto_synth character generation."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    img = Image.new("RGB", (768, 1344), color=(242, 238, 232))
+    width, height = 768, 1344
+    img = Image.new("RGB", (width, height), color=(244, 238, 229))
+    draw = ImageDraw.Draw(img)
+
+    # Subtle warm studio card & halo behind the neutral portrait silhouette
+    draw.rounded_rectangle(
+        (56, 80, width - 56, height - 80),
+        radius=56,
+        fill=(250, 246, 240),
+        outline=(226, 214, 198),
+        width=4,
+    )
+    draw.ellipse((144, 250, 624, 730), fill=(235, 225, 212))
+
+    # Minimal head + neck + shoulders silhouette in calm neutral taupe-slate
+    silhouette_rgb = (138, 126, 118)
+    draw.ellipse((286, 360, 482, 578), fill=silhouette_rgb)
+    draw.rounded_rectangle((344, 548, 424, 652), radius=24, fill=silhouette_rgb)
+    draw.pieslice((156, 622, 612, 1190), start=180, end=360, fill=silhouette_rgb)
+    draw.rectangle((156, 906, 612, 1080), fill=silhouette_rgb)
+    draw.rounded_rectangle((156, 980, 612, 1130), radius=48, fill=(250, 246, 240))
+
     img.save(path, format="PNG")
     return path
 
@@ -390,15 +411,12 @@ async def resolve_character_refs(
             f"Persona: {persona_desc}. Natural skin texture, relaxed closed-lip gentle smile, "
             "soft window daylight, clean cream background, 9:16 vertical framing, no text, no watermark."
         )
-        refs: list[Path] = []
-        if isinstance(gflow, GflowRunner) and not gflow.demo_mode:
-            seed_path = target_dir / "char_seed.png"
-            await asyncio.to_thread(_create_neutral_seed_png, seed_path)
-            refs = [seed_path]
+        seed_path = target_dir / "char_seed.png"
+        await asyncio.to_thread(_create_neutral_seed_png, seed_path)
 
         result = await gflow.generate_image_i2i(
             prompt=synth_prompt,
-            refs=refs,
+            refs=[seed_path],
             out_file=synth_path,
             project_id=project_id,
             profile=profile,
