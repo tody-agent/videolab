@@ -723,7 +723,7 @@ describe('VideoLab Cupertino 4-Step Studio', () => {
     expect(zipLink.getAttribute('href')).toBe('/api/runs/run_demo_1/bundle.zip?allow_warning=true');
   });
 
-  it('omits unchanged image_prompt_en when editing background_vi in ShotEditorDialog', async () => {
+  it('omits unchanged image_prompt_en on background_vi edits and preserves it on script_vi-only edits', async () => {
     const user = userEvent.setup();
     const onRegenerate = vi.fn().mockResolvedValue(undefined);
     const shot = makeShot(0);
@@ -739,7 +739,7 @@ describe('VideoLab Cupertino 4-Step Studio', () => {
     };
 
     try {
-      render(
+      const { rerender } = render(
         <ShotEditorDialog
           shot={shot}
           busy={false}
@@ -754,10 +754,30 @@ describe('VideoLab Cupertino 4-Step Studio', () => {
       await user.click(screen.getByRole('button', { name: /Tạo lại cảnh này/i }));
 
       await waitFor(() => expect(onRegenerate).toHaveBeenCalledTimes(1));
-      const [idx, payload] = onRegenerate.mock.calls[0];
+      const [idx, bgPayload] = onRegenerate.mock.calls[0];
       expect(idx).toBe(0);
-      expect(payload.background_vi).toBe('Bàn đá cẩm thạch tối giản');
-      expect('image_prompt_en' in payload).toBe(false);
+      expect(bgPayload.background_vi).toBe('Bàn đá cẩm thạch tối giản');
+      expect('image_prompt_en' in bgPayload).toBe(false);
+
+      // Re-open with a fresh shot object and edit only script_vi: prompt must be preserved.
+      const shot2 = { ...shot, id: 'shot_0_script_only' };
+      rerender(
+        <ShotEditorDialog
+          shot={shot2}
+          busy={false}
+          onClose={vi.fn()}
+          onRegenerate={onRegenerate}
+        />,
+      );
+      const scriptInput = await screen.findByDisplayValue('Lời thoại cảnh 1');
+      await user.clear(scriptInput);
+      await user.type(scriptInput, 'Lời thoại mới tự nhiên hơn');
+      await user.click(screen.getByRole('button', { name: /Tạo lại cảnh này/i }));
+
+      await waitFor(() => expect(onRegenerate).toHaveBeenCalledTimes(2));
+      const [, scriptPayload] = onRegenerate.mock.calls[1];
+      expect(scriptPayload.script_vi).toBe('Lời thoại mới tự nhiên hơn');
+      expect(scriptPayload.image_prompt_en).toBe(shot2.image_prompt_en);
     } finally {
       HTMLDialogElement.prototype.showModal = origShow;
       HTMLDialogElement.prototype.close = origClose;

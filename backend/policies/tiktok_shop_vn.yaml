@@ -75,7 +75,7 @@ rules:
     patterns:
       - '\binbox\s+(?:qua\s+)?zalo\b'
       - '\b(?:qua|nhắn|liên\s+hệ)\s+zalo\b'
-      - '\bzalo(?:\s*[:\-]?\s*\d[\d\s.\-]{6,})?\b'
+      - '\bzalo(?:\s*[:\-]?\s*\d[\d\s.\-]{5,}\d)?\b'
       - '\bchuyển\s+khoản\s+ngoài\b'
       - '\bgiao\s+dịch\s+ngoài\b'
       - '\blink\s+ngoài\b'
@@ -85,7 +85,7 @@ rules:
       - '\bfacebook\s+cá\s+nhân\b'
       - '\btelegram\b'
       - '\bsố\s+điện\s+thoại\b'
-      - '\bsđt(?:\s*[:\-]?\s*\d[\d\s.\-]{6,})?\b'
+      - '\bsđt(?:\s*[:\-]?\s*\d[\d\s.\-]{5,}\d)?\b'
     phrases:
       - "qua Zalo"
       - "inbox Zalo"

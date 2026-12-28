@@ -116,12 +116,13 @@ export function ShotEditorDialog({
     const submittedKey = `${shot.run_id}:${shot.id ?? shot.shot_index}`;
     const trimmedPrompt = imagePromptEn.trim();
     const initialPrompt = (shot.image_prompt_en || '').trim();
+    const bgChanged = backgroundVi.trim() !== (shot.background_vi || '').trim();
     const payload: RegenerateShotPayload = {
       script_vi: scriptVi.trim(),
       background_vi: backgroundVi.trim(),
       duration_sec: parsedDuration,
     };
-    if (trimmedPrompt !== initialPrompt) {
+    if (trimmedPrompt !== initialPrompt || (!bgChanged && trimmedPrompt)) {
       payload.image_prompt_en = trimmedPrompt;
     }
     try {

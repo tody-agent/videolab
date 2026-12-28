@@ -635,13 +635,16 @@ async def test_script_planner_veo_lite_caps_narration_and_sanitizes_policy() -> 
 
 def test_policy_filter_blocks_bare_sdt_and_phone_digits() -> None:
     assert check_text_policy("Nhắn sđt để nhận mã nhé") != []
-    for raw in (
-        "Nhắn sđt 0912345678 để chốt đơn",
-        "Liên hệ zalo 0912345678 ngay",
-        "Nhắn sđt: 0912 345 678",
-        "zalo: 0912.345.678",
-    ):
+    expected_substrings = (
+        ("Nhắn sđt 0912345678 để chốt đơn", "bên dưới để chốt đơn"),
+        ("Liên hệ zalo 0912345678 ngay", "bên dưới ngay"),
+        ("sđt 0912 345 678. Nhanh nhé", "bên dưới. Nhanh nhé"),
+        ("Nhắn sđt: 0912 345 678", "bên dưới"),
+        ("zalo: 0912.345.678", "bên dưới"),
+    )
+    for raw, expected in expected_substrings:
         sanitized = sanitize_text_deterministic(raw)
+        assert expected in sanitized, f"Expected {expected!r} in {sanitized!r}"
         assert "0912" not in sanitized
         assert "912345678" not in sanitized
         assert "dưới9123" not in sanitized
