@@ -20,7 +20,10 @@ _AUTH_ERROR_PATTERNS = (
     "log in",
     "login required",
     "auth required",
-    "authenticat",
+    "not authenticated",
+    "authentication failed",
+    "authentication required",
+    "re-authenticate",
     "unauthorized",
     "unauthenticated",
 )

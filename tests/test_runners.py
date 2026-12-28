@@ -439,3 +439,140 @@ async def test_ingestor_probes_real_ffmpeg_mp4_and_validates_url(
 
     with pytest.raises(IngestError):
         await ingest_source(tmp_path / "run_bad", source_url="javascript:alert(1)")
+
+
+async def test_preflight_and_auth_error_distinguish_authenticated_vs_negative(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil as _shutil
+
+    real_which = _shutil.which
+
+    def fake_which(name: str) -> str | None:
+        if name == "gflow":
+            return "/usr/bin/gflow"
+        if name in {"agy", "yt-dlp"}:
+            return None
+        return real_which(name)
+
+    monkeypatch.setattr("backend.pipeline.gflow_runner.shutil.which", fake_which)
+
+    # Positive text output ("Authenticated as ...") marks authenticated=True and queries credits
+    calls_pos: list[list[str]] = []
+
+    def positive_exec(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        calls_pos.append(cmd)
+        if cmd[1:3] == ["auth", "status"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="Authenticated as user@example.com\n", stderr=""
+            )
+        if cmd[1:3] == ["credits", "user"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"remaining": 420}', stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="doctor ok", stderr="")
+
+    pf_pos = await GflowRunner(demo_mode=False, exec_fn=positive_exec).preflight_check(
+        profile="default"
+    )
+    assert pf_pos["gflow"]["authenticated"] is True
+    assert pf_pos["gflow"]["credits"] == {"remaining": 420}
+    assert any(cmd[1:3] == ["credits", "user"] for cmd in calls_pos)
+
+    # Positive JSON output ({"authenticated": true}) also passes
+    def positive_json_exec(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["auth", "status"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"authenticated": true}', stderr=""
+            )
+        if cmd[1:3] == ["credits", "user"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"remaining": 100}', stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="doctor ok", stderr="")
+
+    pf_json = await GflowRunner(
+        demo_mode=False, exec_fn=positive_json_exec
+    ).preflight_check(profile="default")
+    assert pf_json["gflow"]["authenticated"] is True
+    assert pf_json["gflow"]["credits"] == {"remaining": 100}
+
+    # Negative output ("not authenticated") marks authenticated=False and skips credits lookup
+    calls_neg: list[list[str]] = []
+
+    def negative_exec(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        calls_neg.append(cmd)
+        if cmd[1:3] == ["auth", "status"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="Status: not authenticated", stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="doctor ok", stderr="")
+
+    pf_neg = await GflowRunner(demo_mode=False, exec_fn=negative_exec).preflight_check(
+        profile="default"
+    )
+    assert pf_neg["gflow"]["authenticated"] is False
+    assert pf_neg["gflow"]["credits"] is None
+    assert not any(cmd[1:3] == ["credits", "user"] for cmd in calls_neg)
+
+    # Non-auth non-zero error mentioning "authenticated" must not set signed_out=True
+    def non_auth_gflow_exec(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="Already authenticated, but project quota exceeded"
+        )
+
+    with pytest.raises(GflowError) as gflow_exc:
+        await GflowRunner(demo_mode=False, exec_fn=non_auth_gflow_exec).create_project(
+            "videolab-quota"
+        )
+    assert gflow_exc.value.signed_out is False
+
+    # AgyClient classifies "not authenticated" as signed_out=True, but not "already authenticated"
+    def agy_not_auth(
+        cmd: list[str], cwd: Path | None = None, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="Error: user is not authenticated"
+        )
+
+    with pytest.raises(AgyError) as agy_neg_exc:
+        await AgyClient(runner=agy_not_auth).ask_json("Ping")
+    assert agy_neg_exc.value.signed_out is True
+
+    def agy_non_auth(
+        cmd: list[str], cwd: Path | None = None, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="Already authenticated, upstream rate limit"
+        )
+
+    with pytest.raises(AgyError) as agy_pos_exc:
+        await AgyClient(runner=agy_non_auth).ask_json("Ping")
+    assert agy_pos_exc.value.signed_out is False
+
+
+async def test_ingest_source_rejects_invalid_url_even_with_uploaded_file(
+    tmp_path: Path,
+) -> None:
+    demo_mp4 = generate_demo_source_video(tmp_path / "uploaded.mp4")
+    bad_dir = tmp_path / "run_bad_combo"
+
+    with pytest.raises(IngestError, match="Invalid"):
+        await ingest_source(
+            bad_dir,
+            source_url="javascript:alert(1)",
+            uploaded_file=demo_mp4,
+        )
+    assert not (bad_dir / "source.mp4").exists()
+
+    good_dir = tmp_path / "run_good_combo"
+    good_url = "https://www.tiktok.com/@shop/video/7123456789012345678"
+    res = await ingest_source(
+        good_dir,
+        source_url=good_url,
+        uploaded_file=demo_mp4,
+    )
+    assert res["origin"] == "upload"
+    assert res["source_url"] == good_url
+    assert Path(res["source_video_path"]).is_file()
+

@@ -391,6 +391,9 @@ async def ingest_source(
     dest = target_dir / "source.mp4"
     cleaned_url = (source_url or "").strip()
 
+    if cleaned_url and not validate_tiktok_url(cleaned_url):
+        raise IngestError(f"Invalid or unsupported TikTok URL: {cleaned_url}")
+
     if uploaded_file is not None:
         src = Path(uploaded_file)
         if not src.is_file():
@@ -399,9 +402,6 @@ async def ingest_source(
             await asyncio.to_thread(shutil.copy2, src, dest)
         info = await asyncio.to_thread(probe_video, dest)
         return _build_ingest_result(dest, "upload", cleaned_url, info)
-
-    if cleaned_url and not validate_tiktok_url(cleaned_url):
-        raise IngestError(f"Invalid or unsupported TikTok URL: {cleaned_url}")
 
     if demo_mode:
         await asyncio.to_thread(generate_demo_source_video, dest)
