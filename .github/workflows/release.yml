@@ -37,11 +37,14 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-  portable-bundle:
+  macos-universal:
     needs: meta
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install genisoimage for macOS Universal DMG
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq genisoimage
 
       - uses: pnpm/action-setup@v4
         with:
@@ -60,17 +63,27 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build macOS 1-click Portable ZIP
+      - name: Install Pillow for icon generation
+        run: python -m pip install --quiet pillow
+
+      - name: Build macOS Universal .dmg, .app.zip, and Portable .zip
         env:
           VERSION: ${{ needs.meta.outputs.version }}
-        run: python packaging/build_portable.py --out-dir dist --version "${VERSION}"
+        run: |
+          python packaging/generate_icons.py
+          python packaging/build_macos_universal.py --out-dir dist --version "${VERSION}"
+          python packaging/build_portable.py --out-dir dist --version "${VERSION}"
+          ls -lh dist/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-portable-zip
-          path: dist/VideoLab-Studio-v*-macOS-portable.zip
+          name: macos-universal-installers
+          path: |
+            dist/VideoLab-Studio-v*-macOS-Universal.dmg
+            dist/VideoLab-Studio-v*-macOS-Universal-App.zip
+            dist/VideoLab-Studio-v*-macOS-portable.zip
 
-      - name: Publish Release with macOS Portable ZIP immediately
+      - name: Publish macOS installers to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.meta.outputs.tag }}
@@ -79,27 +92,24 @@ jobs:
           cat > /tmp/release_notes.md << 'EOF'
           ## VideoLab Studio — TikTok Affiliate Video Studio
 
-          Bản cài đặt dùng thử chính thức cho **macOS (Apple Silicon & Intel)** và **Windows 10/11**.
+          Bản cài đặt dùng thử chính thức cho **macOS (Universal: Apple Silicon M1–M4 & Intel)** và **Windows 10/11**.
 
           ### Chọn file tải về
-          | Nền tảng | File cài đặt | Ghi chú |
+          | Nền tảng | File cài đặt | Cách dùng |
           |---|---|---|
-          | 🍎 **macOS Portable 1-Click (khuyên dùng thử nhanh)** | `VideoLab-Studio-v${VERSION}-macOS-portable.zip` | Giải nén → mở `Install & Start VideoLab.command` (đã build sẵn UI, không cần Node.js) |
-          | 🍎 **macOS Apple Silicon (M1–M4)** | `VideoLab-Studio-v${VERSION}-macOS-AppleSilicon.dmg` | Mở `.dmg`, kéo **VideoLab Studio** vào `Applications` |
-          | 🍎 **macOS Intel** | `VideoLab-Studio-v${VERSION}-macOS-Intel.dmg` | Mở `.dmg`, kéo **VideoLab Studio** vào `Applications` |
+          | 🍎 **macOS Universal (M1–M4 & Intel) — Khuyên dùng** | `VideoLab-Studio-v${VERSION}-macOS-Universal.dmg` | Mở `.dmg`, kéo **VideoLab Studio.app** vào `Applications` |
+          | 🍎 **macOS Universal App (ZIP)** | `VideoLab-Studio-v${VERSION}-macOS-Universal-App.zip` | Giải nén để lấy thẳng **VideoLab Studio.app** |
+          | 🍎 **macOS Portable (.command)** | `VideoLab-Studio-v${VERSION}-macOS-portable.zip` | Giải nén → mở `Install & Start VideoLab.command` |
           | 🪟 **Windows 10/11 (64-bit)** | `VideoLab-Studio-v${VERSION}-Windows-x64-Setup.exe` | Trình cài đặt 1-click, tự tạo shortcut Desktop & Start Menu |
           | 🪟 **Windows Portable** | `VideoLab-Studio-v${VERSION}-Windows-x64-portable.zip` | Giải nén & chạy `VideoLabStudio.exe` |
 
           ### Lưu ý mở lần đầu trên macOS (app mã nguồn mở chưa ký Apple Developer)
           Nếu macOS cảnh báo chưa xác minh nhà phát triển, mở **Terminal** và chạy:
           ```bash
-          # Với bản .dmg kéo vào Applications:
           xattr -dr com.apple.quarantine "/Applications/VideoLab Studio.app"
-
-          # Hoặc với bản Portable giải nén trong Downloads:
-          xattr -cr ~/Downloads/VideoLab-Studio
           ```
-          *(Hoặc chuột phải vào ứng dụng → chọn **Open** → bấm **Open**).*
+          *(Hoặc chuột phải vào **VideoLab Studio.app** → chọn **Open** → bấm **Open**).*
+          Lần mở đầu tiên ứng dụng sẽ tự cài đặt Python 3.12 (đúng kiến trúc Apple Silicon/Intel của máy) và thư viện vào `~/Library/Application Support/VideoLab Studio` (không cần cài Node.js). Từ lần thứ 2 trở đi ứng dụng mở trực tiếp trong ~1 giây.
 
           ### Dùng thử ngay không tốn credit
           - Mở ứng dụng → chọn chế độ **Demo nhanh** ở Bước 1 → dán 1 link TikTok bất kỳ → bấm **Tạo video ngay**.
@@ -108,90 +118,23 @@ jobs:
           sed -i "s/\${VERSION}/${VERSION}/g" /tmp/release_notes.md
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/VideoLab-Studio-v*-macOS-portable.zip --clobber
+            gh release upload "$TAG" \
+              dist/VideoLab-Studio-v*-macOS-Universal.dmg \
+              dist/VideoLab-Studio-v*-macOS-Universal-App.zip \
+              dist/VideoLab-Studio-v*-macOS-portable.zip \
+              --clobber
             gh release edit "$TAG" --title "VideoLab Studio ${TAG}" --notes-file /tmp/release_notes.md
           else
-            gh release create "$TAG" dist/VideoLab-Studio-v*-macOS-portable.zip \
+            gh release create "$TAG" \
+              dist/VideoLab-Studio-v*-macOS-Universal.dmg \
+              dist/VideoLab-Studio-v*-macOS-Universal-App.zip \
+              dist/VideoLab-Studio-v*-macOS-portable.zip \
               --title "VideoLab Studio ${TAG}" \
               --notes-file /tmp/release_notes.md
           fi
 
-  macos-dmg:
-    needs: [meta, portable-bundle]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-latest
-            arch: AppleSilicon
-          - runner: macos-15-intel
-            arch: Intel
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Build frontend SPA
-        run: |
-          pnpm --dir frontend install --frozen-lockfile
-          pnpm --dir frontend build
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install backend and PyInstaller
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install . pyinstaller
-
-      - name: Generate Cupertino app icons
-        run: python packaging/generate_icons.py
-
-      - name: Build VideoLab Studio.app
-        run: pyinstaller --clean --noconfirm packaging/videolab.spec
-
-      - name: Smoke-test frozen macOS app bundle
-        run: |
-          VIDEOLAB_DATA_DIR="/tmp/videolab-smoke-${{ matrix.arch }}" \
-            "./dist/VideoLab Studio.app/Contents/MacOS/VideoLabStudio" --check
-
-      - name: Package macOS DMG installer
-        env:
-          VERSION: ${{ needs.meta.outputs.version }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          rm -rf dist/dmg-stage
-          mkdir -p dist/dmg-stage
-          cp -R "dist/VideoLab Studio.app" dist/dmg-stage/
-          ln -s /Applications dist/dmg-stage/Applications
-          hdiutil create \
-            -volname "VideoLab Studio" \
-            -srcfolder dist/dmg-stage \
-            -ov -format UDZO \
-            "dist/VideoLab-Studio-v${VERSION}-macOS-${ARCH}.dmg"
-          ls -lh "dist/VideoLab-Studio-v${VERSION}-macOS-${ARCH}.dmg"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-${{ matrix.arch }}-dmg
-          path: dist/VideoLab-Studio-v*.dmg
-
-      - name: Upload macOS DMG to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.meta.outputs.tag }}
-        run: gh release upload "$TAG" dist/VideoLab-Studio-v*.dmg --clobber
-
   windows-installer:
-    needs: [meta, portable-bundle]
+    needs: [meta, macos-universal]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

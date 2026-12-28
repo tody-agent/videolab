@@ -19,9 +19,9 @@ Tải bản mới nhất tại **[GitHub Releases](https://github.com/tody-agent
 
 | Nền tảng | File tải về | Cách mở |
 |---|---|---|
-| 🍎 **macOS Apple Silicon (M1–M4)** | `VideoLab-Studio-v*-macOS-AppleSilicon.dmg` | Mở `.dmg`, kéo **VideoLab Studio** vào `Applications` |
-| 🍎 **macOS Intel** | `VideoLab-Studio-v*-macOS-Intel.dmg` | Mở `.dmg`, kéo **VideoLab Studio** vào `Applications` |
-| 🍎 **macOS Portable 1-Click** | `VideoLab-Studio-v*-macOS-portable.zip` | Giải nén → mở `Install & Start VideoLab.command` |
+| 🍎 **macOS Universal (M1–M4 & Intel)** | `VideoLab-Studio-v*-macOS-Universal.dmg` | Mở `.dmg`, kéo **VideoLab Studio.app** vào `Applications` |
+| 🍎 **macOS Universal App (ZIP)** | `VideoLab-Studio-v*-macOS-Universal-App.zip` | Giải nén để lấy thẳng **VideoLab Studio.app** |
+| 🍎 **macOS Portable (.command)** | `VideoLab-Studio-v*-macOS-portable.zip` | Giải nén → mở `Install & Start VideoLab.command` |
 | 🪟 **Windows 10/11 (64-bit)** | `VideoLab-Studio-v*-Windows-x64-Setup.exe` | Chạy trình cài đặt 1-click |
 
 > **Lưu ý mở lần đầu trên macOS:** Vì ứng dụng mã nguồn mở chưa ký chứng chỉ Apple Developer, lần đầu hãy chuột phải → **Open** (hoặc chạy `xattr -dr com.apple.quarantine "/Applications/VideoLab Studio.app"`).

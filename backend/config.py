@@ -13,9 +13,12 @@ def is_frozen_app() -> bool:
 
 
 def get_resource_root(base_dir: Path | None = None) -> Path:
-    """Resolve read-only bundle root (supports source checkout and PyInstaller)."""
+    """Resolve read-only bundle root (supports source checkout, macOS .app, and PyInstaller)."""
     if base_dir is not None:
         return Path(base_dir).resolve()
+    env_resource = os.environ.get("VIDEOLAB_RESOURCE_ROOT", "").strip()
+    if env_resource:
+        return Path(env_resource).expanduser().resolve()
     if is_frozen_app():
         return Path(getattr(sys, "_MEIPASS")).resolve()
     return Path(__file__).resolve().parent.parent

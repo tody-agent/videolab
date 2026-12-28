@@ -133,3 +133,31 @@ def test_build_portable_zip_contains_executable_macos_launchers_and_dist(
             info = zf.getinfo(cmd_name)
             unix_mode = info.external_attr >> 16
             assert unix_mode & stat.S_IXUSR, f"{cmd_name} must be executable"
+
+
+def test_build_macos_universal_app_bundle_and_resource_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_script_module("videolab_macos_univ", "packaging/build_macos_universal.py")
+    app_bundle = mod.build_macos_app_bundle(tmp_path, version="0.1.0-test")
+
+    exe = app_bundle / "Contents" / "MacOS" / "VideoLabStudio"
+    bootstrap = app_bundle / "Contents" / "Resources" / "bootstrap.sh"
+    plist = app_bundle / "Contents" / "Info.plist"
+    icns = app_bundle / "Contents" / "Resources" / "icon.icns"
+    app_res = app_bundle / "Contents" / "Resources" / "app"
+
+    assert exe.is_file() and (exe.stat().st_mode & stat.S_IXUSR)
+    assert bootstrap.is_file() and (bootstrap.stat().st_mode & stat.S_IXUSR)
+    assert plist.is_file() and "com.todyagent.videolab" in plist.read_text(encoding="utf-8")
+    assert icns.is_file() and icns.read_bytes()[:4] == b"icns"
+    assert (app_res / "frontend" / "dist" / "index.html").is_file()
+    assert (app_res / "backend" / "policies" / "tiktok_shop_vn.yaml").is_file()
+
+    monkeypatch.setenv("VIDEOLAB_RESOURCE_ROOT", str(app_res))
+    monkeypatch.setenv("VIDEOLAB_DATA_DIR", str(tmp_path / "data"))
+    cfg = load_config()
+    assert cfg.repo_root == app_res.resolve()
+    assert cfg.frontend_dist_dir == (app_res / "frontend" / "dist").resolve()
+    assert cfg.data_dir == (tmp_path / "data").resolve()
+
