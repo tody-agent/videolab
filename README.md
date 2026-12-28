@@ -60,7 +60,7 @@ videolab/
 │   ├── policies/               # Quy tắc lọc từ khóa TikTok Shop Việt Nam
 │   └── pipeline/               # orchestrator (bao gồm tạo frame/clip qua gflow_runner),
 │                               # ingestor, agy_client, gflow_runner, learner, product_lock,
-│                               # script_planner, policy_filter.py, prompt_compiler,
+│                               # script_planner, policy_filter, prompt_compiler,
 │                               # qa_auditor, voice_tts, assembler
 ├── frontend/                   # React 18 + TypeScript + Vite (Cupertino Vanilla CSS, 4-step UI)
 ├── scripts/

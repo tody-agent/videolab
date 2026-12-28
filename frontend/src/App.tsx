@@ -340,18 +340,18 @@ export default function App() {
   const handleOpenRecentRun = async (summary: RunSummary) => {
     const seq = ++switchSeqRef.current;
     fetchSeqRef.current += 1;
-    selectedRunIdRef.current = summary.id;
     setEditingShot(null);
     setExportResult(null);
     setRunError(null);
     setActiveView('studio');
     try {
       const detail = await getRun(summary.id);
-      if (switchSeqRef.current !== seq || selectedRunIdRef.current !== summary.id) return;
+      if (switchSeqRef.current !== seq) return;
+      selectedRunIdRef.current = detail.id;
       setActiveRun(detail);
       setActiveStep(clampStep(detail.step));
     } catch (err) {
-      if (switchSeqRef.current === seq && selectedRunIdRef.current === summary.id) {
+      if (switchSeqRef.current === seq) {
         setRunError(err instanceof Error ? err.message : 'Không mở được lượt chạy.');
       }
     }
@@ -360,19 +360,19 @@ export default function App() {
   const handleResumeRun = async (id: string) => {
     const seq = ++switchSeqRef.current;
     fetchSeqRef.current += 1;
-    selectedRunIdRef.current = id;
     setEditingShot(null);
     setExportResult(null);
     setRunError(null);
     setActiveView('studio');
     try {
       const detail = await resumeRun(id);
-      if (switchSeqRef.current !== seq || selectedRunIdRef.current !== id) return;
+      if (switchSeqRef.current !== seq) return;
+      selectedRunIdRef.current = detail.id;
       setActiveRun(detail);
       setActiveStep(clampStep(detail.step));
       void refreshRecentRuns();
     } catch (err) {
-      if (switchSeqRef.current === seq && selectedRunIdRef.current === id) {
+      if (switchSeqRef.current === seq) {
         setRunError(err instanceof Error ? err.message : 'Không thể tiếp tục lượt chạy.');
       }
     }
