@@ -42,7 +42,7 @@ pub struct AssembleResult {
 fn detect_best_h264_encoder_args() -> &'static [&'static str] {
     static ENCODER: OnceLock<&'static [&'static str]> = OnceLock::new();
     ENCODER.get_or_init(|| {
-        let Ok(ffmpeg) = which::which("ffmpeg") else {
+        let Some(ffmpeg) = crate::config::find_tool_binary("ffmpeg", None) else {
             return &["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"];
         };
 
@@ -513,8 +513,8 @@ pub fn assemble_final_video_sync(
     bgm_volume: f64,
     burn_subtitles: bool,
 ) -> Result<AssembleResult, String> {
-    let ffmpeg = which::which("ffmpeg")
-        .map_err(|_| "ffmpeg is not installed or not on PATH".to_string())?;
+    let ffmpeg = crate::config::find_tool_binary("ffmpeg", None)
+        .ok_or_else(|| "ffmpeg is not installed or not on PATH".to_string())?;
     assemble_final_video_with_bins(
         clips,
         scripts,
@@ -536,8 +536,8 @@ pub fn crop_edge_watermark_sync(clip_in: &Path, clip_out: &Path) -> Result<PathB
     if let Some(parent) = clip_out.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let ffmpeg = which::which("ffmpeg")
-        .map_err(|_| "ffmpeg is not installed or not on PATH".to_string())?;
+    let ffmpeg = crate::config::find_tool_binary("ffmpeg", None)
+        .ok_or_else(|| "ffmpeg is not installed or not on PATH".to_string())?;
     let info = probe_video_sync(clip_in)?;
 
     let vf = format!(

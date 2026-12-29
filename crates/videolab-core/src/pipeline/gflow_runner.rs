@@ -13,7 +13,7 @@ pub const OMNI_MIN_DURATION: i64 = 3;
 pub const OMNI_MAX_DURATION: i64 = 15;
 const PREFLIGHT_CACHE_TTL: Duration = Duration::from_secs(60);
 
-const AUTH_ERROR_PATTERNS: [&str; 17] = [
+const AUTH_ERROR_PATTERNS: [&str; 16] = [
     "not signed in",
     "signed out",
     "sign in",
@@ -30,7 +30,6 @@ const AUTH_ERROR_PATTERNS: [&str; 17] = [
     "re-authenticate",
     "reauth",
     "not eligible",
-    "cookie",
 ];
 
 #[derive(Debug, Clone)]
@@ -50,6 +49,9 @@ impl std::error::Error for GflowError {}
 
 pub fn is_auth_error(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
+    if low.contains("flow session verified") || low.contains("session verified as") {
+        return false;
+    }
     AUTH_ERROR_PATTERNS.iter().any(|p| low.contains(p))
 }
 
@@ -326,9 +328,26 @@ pub struct GflowRunner {
     pub demo_mode: bool,
     pub gflow_bin: String,
     pub timeout_sec: u64,
+    pub extra_bin_dir: Option<PathBuf>,
     profile_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     preflight_cache: Arc<RwLock<HashMap<String, CachedPreflightProbe>>>,
     exec_fn: Option<Arc<GflowExecFn>>,
+}
+
+fn strip_default_profile_args(cmd: &[String]) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(cmd.len());
+    let mut stripped = false;
+    let mut i = 0;
+    while i < cmd.len() {
+        if cmd[i] == "--profile" && cmd.get(i + 1).map(String::as_str) == Some("default") {
+            stripped = true;
+            i += 2;
+            continue;
+        }
+        out.push(cmd[i].clone());
+        i += 1;
+    }
+    stripped.then_some(out)
 }
 
 impl GflowRunner {
@@ -337,10 +356,26 @@ impl GflowRunner {
             demo_mode,
             gflow_bin: "gflow".to_string(),
             timeout_sec: 300,
+            extra_bin_dir: None,
             profile_locks: Arc::new(Mutex::new(HashMap::new())),
             preflight_cache: Arc::new(RwLock::new(HashMap::new())),
             exec_fn: None,
         }
+    }
+
+    pub fn with_bin_dir(mut self, bin_dir: PathBuf) -> Self {
+        self.extra_bin_dir = Some(bin_dir);
+        self
+    }
+
+    pub fn clear_preflight_cache(&self) {
+        if let Ok(mut map) = self.preflight_cache.write() {
+            map.clear();
+        }
+    }
+
+    fn resolve_tool(&self, name: &str) -> Option<PathBuf> {
+        crate::config::find_tool_binary(name, self.extra_bin_dir.as_deref())
     }
 
     pub fn with_exec_fn(mut self, f: Arc<GflowExecFn>) -> Self {
@@ -364,40 +399,58 @@ impl GflowRunner {
             .clone()
     }
 
+    async fn exec_cmd_raw(&self, cmd: &[String]) -> Result<(i32, String, String), GflowError> {
+        if let Some(ref f) = self.exec_fn {
+            return f(cmd);
+        }
+        let bin_path = self.resolve_tool(&self.gflow_bin).ok_or_else(|| GflowError {
+            message: "gflow CLI is not installed or not on PATH".to_string(),
+            signed_out: false,
+            exit_code: 127,
+        })?;
+        let mut proc = Command::new(bin_path);
+        if cmd.len() > 1 {
+            proc.args(&cmd[1..]);
+        }
+        let out = tokio::time::timeout(Duration::from_secs(self.timeout_sec), proc.output())
+            .await
+            .map_err(|_| GflowError {
+                message: format!("gflow CLI timed out after {}s", self.timeout_sec),
+                signed_out: false,
+                exit_code: 124,
+            })?
+            .map_err(|e| GflowError {
+                message: format!("gflow CLI execution error: {e}"),
+                signed_out: false,
+                exit_code: 1,
+            })?;
+        Ok((
+            out.status.code().unwrap_or(1),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        ))
+    }
+
     async fn run_cmd(&self, cmd: &[String], profile: &str) -> Result<(String, String), GflowError> {
         let lock = self.profile_lock(profile);
         let _guard = lock.lock().await;
 
-        let (code, stdout, stderr) = if let Some(ref f) = self.exec_fn {
-            f(cmd)?
-        } else {
-            let bin_path = which::which(&self.gflow_bin).map_err(|_| GflowError {
-                message: "gflow CLI is not installed or not on PATH".to_string(),
-                signed_out: false,
-                exit_code: 127,
-            })?;
-            let mut proc = Command::new(bin_path);
-            if cmd.len() > 1 {
-                proc.args(&cmd[1..]);
+        let (mut code, mut stdout, mut stderr) = self.exec_cmd_raw(cmd).await?;
+
+        // If user kept profile="default" in VideoLab but their gflow default profile has a custom name,
+        // retry once omitting `--profile default` when gflow complains about the profile name.
+        if code != 0 && profile.trim() == "default" {
+            let combined_low = format!("{}\n{}", stderr, stdout).to_ascii_lowercase();
+            if combined_low.contains("profile") {
+                if let Some(fallback_cmd) = strip_default_profile_args(cmd) {
+                    if let Ok((c2, out2, err2)) = self.exec_cmd_raw(&fallback_cmd).await {
+                        code = c2;
+                        stdout = out2;
+                        stderr = err2;
+                    }
+                }
             }
-            let out = tokio::time::timeout(Duration::from_secs(self.timeout_sec), proc.output())
-                .await
-                .map_err(|_| GflowError {
-                    message: format!("gflow CLI timed out after {}s", self.timeout_sec),
-                    signed_out: false,
-                    exit_code: 124,
-                })?
-                .map_err(|e| GflowError {
-                    message: format!("gflow CLI execution error: {e}"),
-                    signed_out: false,
-                    exit_code: 1,
-                })?;
-            (
-                out.status.code().unwrap_or(1),
-                String::from_utf8_lossy(&out.stdout).to_string(),
-                String::from_utf8_lossy(&out.stderr).to_string(),
-            )
-        };
+        }
 
         if code != 0 {
             let combined = format!("{}\n{}", stderr.trim(), stdout.trim());
@@ -633,34 +686,56 @@ impl GflowRunner {
             if demo {
                 return (true, None, None);
             }
-            let mut auth_cmd = Command::new(bin);
-            auth_cmd.args(["auth", "status", "--profile", &prof_str]);
-            let auth_res = tokio::time::timeout(Duration::from_secs(12), auth_cmd.output()).await;
-            let (authed, mut err_msg) = match auth_res {
-                Ok(Ok(out)) => {
-                    let text = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    let ok = out.status.success() && !is_auth_error(&text);
-                    let err = if ok {
-                        None
-                    } else {
-                        Some(text.trim().chars().take(240).collect::<String>())
-                    };
-                    (ok, err)
+
+            async fn probe_auth_once(bin: &Path, profile_arg: Option<&str>) -> (bool, Option<String>) {
+                let mut auth_cmd = Command::new(bin);
+                auth_cmd.args(["auth", "status"]);
+                if let Some(p) = profile_arg {
+                    auth_cmd.args(["--profile", p]);
                 }
-                Ok(Err(e)) => (false, Some(e.to_string())),
-                Err(_) => (false, Some("gflow auth status timed out".to_string())),
-            };
+                match tokio::time::timeout(Duration::from_secs(25), auth_cmd.output()).await {
+                    Ok(Ok(out)) => {
+                        let text = format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        let ok = out.status.success() && !is_auth_error(&text);
+                        let err = if ok {
+                            None
+                        } else {
+                            Some(text.trim().chars().take(240).collect::<String>())
+                        };
+                        (ok, err)
+                    }
+                    Ok(Err(e)) => (false, Some(e.to_string())),
+                    Err(_) => (false, Some("gflow auth status timed out".to_string())),
+                }
+            }
+
+            let (mut authed, mut err_msg) = probe_auth_once(bin, Some(&prof_str)).await;
+            let mut used_bare_default = false;
+            if !authed && prof_str == "default" {
+                let (bare_ok, bare_err) = probe_auth_once(bin, None).await;
+                if bare_ok {
+                    authed = true;
+                    err_msg = None;
+                    used_bare_default = true;
+                } else if err_msg.as_deref().unwrap_or("").is_empty() {
+                    err_msg = bare_err;
+                }
+            }
 
             let mut credits = None;
             if authed {
                 let mut cred_cmd = Command::new(bin);
-                cred_cmd.args(["credits", "user", "--profile", &prof_str, "--json"]);
+                cred_cmd.args(["credits", "user"]);
+                if !used_bare_default {
+                    cred_cmd.args(["--profile", &prof_str]);
+                }
+                cred_cmd.arg("--json");
                 if let Ok(Ok(out)) =
-                    tokio::time::timeout(Duration::from_secs(10), cred_cmd.output()).await
+                    tokio::time::timeout(Duration::from_secs(15), cred_cmd.output()).await
                 {
                     if out.status.success() {
                         credits = serde_json::from_slice(&out.stdout).ok();
@@ -736,12 +811,12 @@ impl GflowRunner {
             profile.trim()
         };
 
-        let gflow_path = which::which(&self.gflow_bin).ok();
-        let agy_path = which::which("agy").ok();
-        let ffmpeg_path = which::which("ffmpeg").ok();
-        let ffprobe_path = which::which("ffprobe").ok();
-        let ytdlp_path = which::which("yt-dlp").ok();
-        let rea_path = which::which("rea-video").ok();
+        let gflow_path = self.resolve_tool(&self.gflow_bin);
+        let agy_path = self.resolve_tool("agy");
+        let ffmpeg_path = self.resolve_tool("ffmpeg");
+        let ffprobe_path = self.resolve_tool("ffprobe");
+        let ytdlp_path = self.resolve_tool("yt-dlp");
+        let rea_path = self.resolve_tool("rea-video");
 
         let cached = self
             .preflight_cache
@@ -923,5 +998,57 @@ mod tests {
         assert_eq!(probe.height, 1920);
         assert!(probe.has_audio, "Generated video clip MUST have built-in audio");
         assert_eq!(probe.audio_channels, 2);
+    }
+
+    #[test]
+    fn test_is_auth_error_accepts_gflow_session_verified_with_cookies_present() {
+        let ok_stdout = "Flow session verified as user@gmail.com.\ncookies_present: True\n";
+        assert!(
+            !is_auth_error(ok_stdout),
+            "cookies_present: True in gflow auth status output must NOT be treated as an auth error"
+        );
+        assert!(is_auth_error("Not signed in. Run gflow auth login --browser chrome"));
+        assert!(is_auth_error("Session expired — please sign in again"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_preflight_and_run_cmd_fallback_when_default_profile_is_custom_named() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_gflow = tmp.path().join("gflow");
+        let script = r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "default" ]; then
+    echo "Error: Profile 'default' not found in config.toml" >&2
+    exit 1
+  fi
+done
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  printf "Flow session verified as creator@gmail.com.\ncookies_present: True\n"
+  exit 0
+fi
+if [ "$1" = "credits" ] && [ "$2" = "user" ]; then
+  printf '{"balance":1500}'
+  exit 0
+fi
+if [ "$1" = "project" ] && [ "$2" = "create" ]; then
+  printf '{"project_id":"proj_custom_default"}'
+  exit 0
+fi
+exit 0
+"#;
+        fs::write(&fake_gflow, script).unwrap();
+        fs::set_permissions(&fake_gflow, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = GflowRunner::new(false).with_bin_dir(tmp.path().to_path_buf());
+        let pf = runner.preflight_check("default", true).await;
+        assert_eq!(pf["gflow"]["installed"], serde_json::json!(true));
+        assert_eq!(pf["gflow"]["authenticated"], serde_json::json!(true));
+        assert_eq!(pf["gflow"]["credits"]["balance"], serde_json::json!(1500));
+
+        let proj_id = runner.create_project("Test Flow", "default").await.unwrap();
+        assert_eq!(proj_id, "proj_custom_default");
     }
 }

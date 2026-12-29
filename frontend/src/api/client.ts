@@ -102,6 +102,25 @@ export function getPreflight(profile?: string, refresh = false): Promise<Preflig
   return requestJson<PreflightResult>(`/api/preflight${qs ? `?${qs}` : ''}`);
 }
 
+export function installMissingTools(): Promise<PreflightResult> {
+  return requestJson<PreflightResult>('/api/preflight/install-tools', {
+    method: 'POST',
+  });
+}
+
+export function launchGflowLogin(
+  profile?: string,
+): Promise<{ launched: boolean; profile: string; message: string }> {
+  return requestJson<{ launched: boolean; profile: string; message: string }>(
+    '/api/preflight/gflow-login',
+    {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify(profile ? { profile } : {}),
+    },
+  );
+}
+
 export function getSettings(): Promise<AppSettings> {
   return requestJson<AppSettings>('/api/settings');
 }

@@ -913,4 +913,88 @@ describe('VideoLab Cupertino 4-Step Studio', () => {
     expect(screen.queryByRole('button', { name: /Dùng thử Demo nhanh/i })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Mở Kết nối & Tín dụng/i })).toBeInTheDocument();
   });
+
+  it('supports 1-click Auto-Install Missing Tools and Google Flow Login in ConnectionsView', async () => {
+    let toolsInstalled = false;
+    let loginCalls = 0;
+
+    const incompletePreflight: PreflightResult = {
+      ...mockPreflight,
+      ready: false,
+      gflow: {
+        installed: true,
+        path: '/Users/dev/.local/bin/gflow',
+        authenticated: false,
+        credits: null,
+        doctor: null,
+        error: 'Not signed in. Run gflow auth login --browser chrome',
+      },
+      ffmpeg: { installed: false, path: null },
+      ffprobe: { installed: false, path: null },
+      yt_dlp: { installed: false, path: null },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      mockFetchImplementation((url, init) => {
+        if (url === '/api/preflight/install-tools' && init?.method === 'POST') {
+          toolsInstalled = true;
+          return new Response(
+            JSON.stringify({
+              ...incompletePreflight,
+              ffmpeg: { installed: true, path: '/Users/dev/Library/Application Support/VideoLab Studio/bin/ffmpeg' },
+              ffprobe: { installed: true, path: '/Users/dev/Library/Application Support/VideoLab Studio/bin/ffprobe' },
+              yt_dlp: { installed: true, path: '/Users/dev/Library/Application Support/VideoLab Studio/bin/yt-dlp' },
+              installed_tools: ['ffmpeg', 'ffprobe', 'yt-dlp'],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === '/api/preflight/gflow-login' && init?.method === 'POST') {
+          loginCalls += 1;
+          return new Response(
+            JSON.stringify({
+              launched: true,
+              profile: 'default',
+              message: 'Đã mở Google Chrome để đăng nhập Google Flow. Sau khi đăng nhập xong, hãy bấm Kiểm tra lại.',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.startsWith('/api/preflight')) {
+          return new Response(
+            JSON.stringify(
+              toolsInstalled
+                ? {
+                    ...mockPreflight,
+                    installed_tools: ['ffmpeg', 'ffprobe', 'yt-dlp'],
+                  }
+                : incompletePreflight,
+            ),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return null;
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const nav = screen.getByRole('navigation', { name: /danh mục chức năng/i });
+    await user.click(within(nav).getByRole('button', { name: /Kết nối & Tín dụng/i }));
+
+    const loginBtn = await screen.findByRole('button', { name: /Đăng nhập Google Flow/i });
+    await user.click(loginBtn);
+    expect(loginCalls).toBe(1);
+    expect(await screen.findByText(/Đã mở Google Chrome để đăng nhập Google Flow/i)).toBeInTheDocument();
+
+    const installBtn = screen.getByRole('button', { name: /Tự động cài công cụ thiếu/i });
+    await user.click(installBtn);
+
+    expect(
+      await screen.findByText(/Đã tự động tải và cài đặt: ffmpeg, ffprobe, yt-dlp/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Tự động cài công cụ thiếu/i })).not.toBeInTheDocument();
+  });
 });

@@ -923,8 +923,8 @@ pub fn probe_video_with_bins(
 }
 
 pub fn probe_video_detailed_sync(video_path: &Path) -> Result<VideoProbeInfo, ProbeError> {
-    let ffprobe = which::which("ffprobe").ok();
-    let ffmpeg = which::which("ffmpeg").ok();
+    let ffprobe = crate::config::find_tool_binary("ffprobe", None);
+    let ffmpeg = crate::config::find_tool_binary("ffmpeg", None);
     probe_video_with_bins(video_path, ffprobe.as_deref(), ffmpeg.as_deref())
 }
 
@@ -945,8 +945,8 @@ pub async fn probe_video(video_path: PathBuf) -> Result<VideoProbeInfo, String> 
 }
 
 pub fn generate_demo_source_video_sync(out_path: &Path, duration_sec: f64) -> Result<PathBuf, String> {
-    let ffmpeg = which::which("ffmpeg")
-        .map_err(|_| "ffmpeg is not installed or not on PATH".to_string())?;
+    let ffmpeg = crate::config::find_tool_binary("ffmpeg", None)
+        .ok_or_else(|| "ffmpeg is not installed or not on PATH".to_string())?;
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -1057,8 +1057,8 @@ async fn download_with_ytdlp(
     out_dir: &Path,
     use_chrome_cookies: bool,
 ) -> Result<PathBuf, String> {
-    let ytdlp = which::which("yt-dlp")
-        .map_err(|_| "Chưa cài đặt yt-dlp trên PATH.".to_string())?;
+    let ytdlp = crate::config::find_tool_binary("yt-dlp", None)
+        .ok_or_else(|| "Chưa cài đặt yt-dlp trên PATH.".to_string())?;
 
     let template = out_dir.join("source.%(ext)s");
     let mut cmd = Command::new(ytdlp);
@@ -1123,7 +1123,7 @@ async fn download_with_ytdlp(
         .next()
         .ok_or_else(|| "yt-dlp exited successfully but no source video file was saved".to_string())?;
 
-    if let Ok(ffmpeg) = which::which("ffmpeg") {
+    if let Some(ffmpeg) = crate::config::find_tool_binary("ffmpeg", None) {
         let remux = Command::new(ffmpeg)
             .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
             .arg(&found)

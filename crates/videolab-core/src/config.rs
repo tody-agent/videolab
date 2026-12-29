@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub struct AppConfig {
     pub repo_root: PathBuf,
     pub data_dir: PathBuf,
+    pub bin_dir: PathBuf,
     pub db_path: PathBuf,
     pub runs_dir: PathBuf,
     pub characters_dir: PathBuf,
@@ -20,6 +21,7 @@ impl AppConfig {
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         for dir in [
             &self.data_dir,
+            &self.bin_dir,
             self.db_path.parent().unwrap_or(&self.data_dir),
             &self.runs_dir,
             &self.characters_dir,
@@ -36,6 +38,7 @@ impl AppConfig {
         let data_dir = data_dir.as_ref().to_path_buf();
         let repo_root = repo_root.as_ref().to_path_buf();
         Self {
+            bin_dir: data_dir.join("bin"),
             db_path: data_dir.join("videolab.db"),
             runs_dir: data_dir.join("runs"),
             characters_dir: data_dir.join("characters"),
@@ -170,6 +173,58 @@ fn sorted_child_dirs_desc(parent: &Path, suffix: &[&str]) -> Vec<PathBuf> {
     dirs.into_iter().map(|(_, p)| p).collect()
 }
 
+fn check_bin_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if cfg!(target_os = "windows") && !name.to_ascii_lowercase().ends_with(".exe") {
+        let with_exe = dir.join(format!("{name}.exe"));
+        if with_exe.is_file() {
+            return Some(with_exe);
+        }
+    }
+    None
+}
+
+pub fn find_tool_binary(name: &str, extra_bin_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = extra_bin_dir {
+        if let Some(found) = check_bin_in_dir(dir, name) {
+            return Some(found);
+        }
+    }
+    if let Ok(found) = which::which(name) {
+        return Some(found);
+    }
+    let active_bin = load_config(None).bin_dir;
+    if let Some(found) = check_bin_in_dir(&active_bin, name) {
+        return Some(found);
+    }
+    let default_bin = get_default_user_data_dir().join("bin");
+    if default_bin != active_bin {
+        if let Some(found) = check_bin_in_dir(&default_bin, name) {
+            return Some(found);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            for cand_dir in [parent.join("bin"), parent.join("resources").join("bin")] {
+                if let Some(found) = check_bin_in_dir(&cand_dir, name) {
+                    return Some(found);
+                }
+            }
+            if parent.file_name().and_then(|n| n.to_str()) == Some("MacOS") {
+                if let Some(contents) = parent.parent() {
+                    if let Some(found) = check_bin_in_dir(&contents.join("Resources").join("bin"), name) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn collect_extra_path_candidates(
     exe_path: Option<&Path>,
     data_dir: Option<&Path>,
@@ -184,7 +239,7 @@ pub fn collect_extra_path_candidates(
         }
     };
 
-    // 1. Highest priority: bundled binaries inside app package & user data bin dir
+    // 1. Highest priority: bundled binaries inside app package & user data bin dir (+ legacy .venv)
     if let Some(exe) = exe_path {
         if let Some(parent) = exe.parent() {
             push(parent.to_path_buf());
@@ -199,6 +254,11 @@ pub fn collect_extra_path_candidates(
     }
     if let Some(dd) = data_dir {
         push(dd.join("bin"));
+        if cfg!(target_os = "windows") {
+            push(dd.join(".venv").join("Scripts"));
+        } else {
+            push(dd.join(".venv").join("bin"));
+        }
     }
 
     // 2. User login-shell $PATH (covers custom .zprofile/.zshrc/.bashrc entries)
@@ -222,6 +282,7 @@ pub fn collect_extra_path_candidates(
         for p in [
             PathBuf::from("/usr/local/bin"),
             PathBuf::from("/usr/local/sbin"),
+            PathBuf::from("/snap/bin"),
         ] {
             push(p);
         }
@@ -230,6 +291,7 @@ pub fn collect_extra_path_candidates(
     for rel in [
         ".local/bin",
         ".cargo/bin",
+        "bin",
         ".bun/bin",
         ".volta/bin",
         ".pyenv/shims",
@@ -372,23 +434,27 @@ fn resolve_login_shell_paths(force_refresh: bool) -> Vec<PathBuf> {
 fn augment_runtime_path_inner(force_refresh: bool) -> Vec<PathBuf> {
     let home = home_dir();
     let exe_path = env::current_exe().ok();
-    let data_dir = if let Ok(env_data) = env::var("VIDEOLAB_DATA_DIR") {
-        let trimmed = env_data.trim();
-        if !trimmed.is_empty() {
-            PathBuf::from(trimmed)
-        } else {
-            get_default_user_data_dir()
-        }
-    } else {
-        get_default_user_data_dir()
-    };
+    let default_data_dir = get_default_user_data_dir();
+    let active_data_dir = load_config(None).data_dir;
+    for data_dir in [&active_data_dir, &default_data_dir] {
+        let managed_bin = data_dir.join("bin");
+        let _ = fs::create_dir_all(&managed_bin);
+    }
     let shell_paths = resolve_login_shell_paths(force_refresh);
-    let candidates = collect_extra_path_candidates(
+    let mut candidates = collect_extra_path_candidates(
         exe_path.as_deref(),
-        Some(&data_dir),
+        Some(&active_data_dir),
         &home,
         &shell_paths,
     );
+    if default_data_dir != active_data_dir {
+        candidates.insert(0, default_data_dir.join("bin"));
+        if cfg!(target_os = "windows") {
+            candidates.push(default_data_dir.join(".venv").join("Scripts"));
+        } else {
+            candidates.push(default_data_dir.join(".venv").join("bin"));
+        }
+    }
 
     let current_raw = env::var_os("PATH").unwrap_or_default();
     let current_entries: Vec<PathBuf> = env::split_paths(&current_raw).collect();
@@ -427,10 +493,18 @@ mod tests {
         let cfg = load_config(Some(tmp.path()));
         cfg.ensure_dirs().unwrap();
         assert!(cfg.data_dir.is_dir());
+        assert!(cfg.bin_dir.is_dir());
         assert!(cfg.runs_dir.is_dir());
         assert!(cfg.characters_dir.is_dir());
         assert!(cfg.cache_dir.is_dir());
         assert_eq!(cfg.db_path, tmp.path().join("data").join("videolab.db"));
+
+        let fake_tool = cfg.bin_dir.join("videolab-fake-tool");
+        fs::write(&fake_tool, b"#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            find_tool_binary("videolab-fake-tool", Some(&cfg.bin_dir)),
+            Some(fake_tool)
+        );
     }
 
     #[test]

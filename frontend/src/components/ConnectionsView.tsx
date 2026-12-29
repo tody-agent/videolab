@@ -1,13 +1,19 @@
 import { useEffect, useState } from 'react';
-import { normalizeVoicePreset, updateSettings } from '../api/client';
+import {
+  installMissingTools,
+  launchGflowLogin,
+  normalizeVoicePreset,
+  updateSettings,
+} from '../api/client';
 import type { AppSettings, PreflightResult, RunMode, VideoModel } from '../types';
-import { CheckCircleIcon, RefreshIcon } from './Icons';
+import { CheckCircleIcon, DownloadIcon, RefreshIcon } from './Icons';
 
 interface ConnectionsViewProps {
   preflight: PreflightResult | null;
   settings: AppSettings | null;
   refreshing: boolean;
   onRefreshPreflight: () => Promise<void>;
+  onPreflightUpdated?: (next: PreflightResult) => void;
   onSettingsUpdated: (next: AppSettings) => void;
 }
 
@@ -16,6 +22,10 @@ interface ToolStatusCard {
   ok: boolean;
   detail: string;
   hint: string;
+  errorDetail?: string | null;
+  actionLabel?: string;
+  onAction?: () => void;
+  actionBusy?: boolean;
   optional?: boolean;
 }
 
@@ -24,6 +34,7 @@ export function ConnectionsView({
   settings,
   refreshing,
   onRefreshPreflight,
+  onPreflightUpdated,
   onSettingsUpdated,
 }: ConnectionsViewProps) {
   const [profileName, setProfileName] = useState(settings?.default_profile ?? 'default');
@@ -37,6 +48,11 @@ export function ConnectionsView({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [installingTools, setInstallingTools] = useState(false);
+  const [launchingLogin, setLaunchingLogin] = useState(false);
+  const [toolNotice, setToolNotice] = useState<string | null>(null);
+  const [toolError, setToolError] = useState<string | null>(null);
+
   useEffect(() => {
     if (!settings) return;
     setProfileName(settings.default_profile);
@@ -48,6 +64,54 @@ export function ConnectionsView({
     setUseCookies(settings.use_chrome_cookies);
   }, [settings]);
 
+  const hasMissingMediaTools = Boolean(
+    preflight &&
+      (!preflight.ffmpeg?.installed ||
+        !preflight.ffprobe?.installed ||
+        !preflight.yt_dlp?.installed),
+  );
+
+  const handleInstallTools = async () => {
+    setInstallingTools(true);
+    setToolNotice(null);
+    setToolError(null);
+    try {
+      const updated = await installMissingTools();
+      onPreflightUpdated?.(updated);
+      const list = updated.installed_tools ?? [];
+      setToolNotice(
+        list.length > 0
+          ? `Đã tự động tải và cài đặt: ${list.join(', ')}.`
+          : 'Tất cả công cụ media (ffmpeg, ffprobe, yt-dlp) đã sẵn sàng.',
+      );
+    } catch (err) {
+      setToolError(
+        err instanceof Error ? err.message : 'Không thể tự động tải bộ công cụ media.',
+      );
+    } finally {
+      setInstallingTools(false);
+    }
+  };
+
+  const handleGflowLogin = async () => {
+    setLaunchingLogin(true);
+    setToolNotice(null);
+    setToolError(null);
+    try {
+      const cleanProfile = profileName.trim() || 'default';
+      const res = await launchGflowLogin(cleanProfile);
+      setToolNotice(res.message);
+    } catch (err) {
+      setToolError(
+        err instanceof Error ? err.message : 'Không thể khởi chạy đăng nhập Google Flow.',
+      );
+    } finally {
+      setLaunchingLogin(false);
+    }
+  };
+
+  const gflowNeedsLogin = Boolean(preflight?.gflow?.installed && !preflight?.gflow?.authenticated);
+
   const cards: ToolStatusCard[] = [
     {
       name: 'gflow-cli',
@@ -58,6 +122,10 @@ export function ConnectionsView({
           : 'Đã cài nhưng chưa đăng nhập'
         : 'Chưa cài đặt',
       hint: 'gflow auth login --browser chrome',
+      errorDetail: gflowNeedsLogin ? preflight?.gflow?.error : null,
+      actionLabel: gflowNeedsLogin ? 'Đăng nhập Google Flow' : undefined,
+      onAction: gflowNeedsLogin ? () => void handleGflowLogin() : undefined,
+      actionBusy: launchingLogin,
     },
     {
       name: 'agy CLI',
@@ -69,19 +137,25 @@ export function ConnectionsView({
       name: 'ffmpeg',
       ok: Boolean(preflight?.ffmpeg?.installed),
       detail: preflight?.ffmpeg?.installed ? 'Sẵn sàng ghép H.264/AAC (1-pass)' : 'Thiếu trên PATH',
-      hint: 'brew install ffmpeg / apt install ffmpeg',
+      hint: preflight?.ffmpeg?.installed
+        ? (preflight.ffmpeg.path || 'brew install ffmpeg')
+        : 'Bấm "Tự động cài công cụ thiếu" ở góc trên',
     },
     {
       name: 'ffprobe',
       ok: Boolean(preflight?.ffprobe?.installed),
       detail: preflight?.ffprobe?.installed ? 'Sẵn sàng đọc thông số' : 'Thiếu trên PATH',
-      hint: 'Đi kèm gói ffmpeg',
+      hint: preflight?.ffprobe?.installed
+        ? (preflight.ffprobe.path || 'Đi kèm gói ffmpeg')
+        : 'Bấm "Tự động cài công cụ thiếu" ở góc trên',
     },
     {
       name: 'yt-dlp',
       ok: Boolean(preflight?.yt_dlp?.installed),
       detail: preflight?.yt_dlp?.installed ? (preflight.yt_dlp.path || 'Sẵn sàng') : 'Chưa cài đặt',
-      hint: 'brew install yt-dlp / winget install yt-dlp.yt-dlp',
+      hint: preflight?.yt_dlp?.installed
+        ? 'Sẵn sàng tải video mẫu TikTok'
+        : 'Bấm "Tự động cài công cụ thiếu" ở góc trên',
     },
     {
       name: 'native-audio',
@@ -131,18 +205,48 @@ export function ConnectionsView({
   return (
     <section className="view-split" aria-label="Kiểm tra kết nối công cụ và cài đặt mặc định">
       <div className="view-panel">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <div>
             <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Trạng thái công cụ cục bộ</h2>
             <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-secondary)' }}>
               Cần <code className="mono">gflow-cli</code> + <code className="mono">agy</code> để chạy chế độ Tự động; chế độ Demo chạy không cần đăng nhập.
             </p>
           </div>
-          <button type="button" className="btn-secondary" disabled={refreshing} onClick={onRefreshPreflight}>
-            <RefreshIcon size={13} />
-            <span>{refreshing ? 'Đang quét...' : 'Kiểm tra lại'}</span>
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {hasMissingMediaTools && (
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={installingTools || refreshing}
+                onClick={() => void handleInstallTools()}
+              >
+                <DownloadIcon size={13} />
+                <span>{installingTools ? 'Đang tải ffmpeg / yt-dlp...' : 'Tự động cài công cụ thiếu'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={refreshing || installingTools}
+              onClick={() => void onRefreshPreflight()}
+            >
+              <RefreshIcon size={13} />
+              <span>{refreshing ? 'Đang quét...' : 'Kiểm tra lại'}</span>
+            </button>
+          </div>
         </div>
+
+        {toolNotice && (
+          <div className="banner banner-green" role="status">
+            <CheckCircleIcon size={14} />
+            <span>{toolNotice}</span>
+          </div>
+        )}
+        {toolError && (
+          <div className="banner banner-red" role="alert">
+            <span>{toolError}</span>
+          </div>
+        )}
 
         <div className="scroll-region" style={{ flex: 1, minHeight: 0 }}>
           <div className="check-grid">
@@ -155,7 +259,27 @@ export function ConnectionsView({
                   </span>
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--ink)' }}>{card.detail}</div>
-                <div className="mono" style={{ fontSize: 10.5, color: 'var(--ink-secondary)' }}>{card.hint}</div>
+                <div className="mono" style={{ fontSize: 10.5, color: 'var(--ink-secondary)', wordBreak: 'break-all' }}>
+                  {card.hint}
+                </div>
+                {card.errorDetail && (
+                  <div className="mono" style={{ fontSize: 10.5, color: 'var(--danger, #c93b2b)', wordBreak: 'break-word' }}>
+                    {card.errorDetail}
+                  </div>
+                )}
+                {card.actionLabel && card.onAction && (
+                  <div style={{ marginTop: 4 }}>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ height: 26, fontSize: 11.5, padding: '0 10px' }}
+                      disabled={card.actionBusy}
+                      onClick={card.onAction}
+                    >
+                      {card.actionBusy ? 'Đang mở Chrome...' : card.actionLabel}
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -184,8 +308,8 @@ export function ConnectionsView({
             value={videoModel}
             onChange={(e) => setVideoModel(e.target.value as VideoModel)}
           >
-            <option value="omni-1.2">omni-1.2 (Linh hoạt 3–15s · có âm thanh gốc)</option>
-            <option value="veo-lite">veo-lite (Nhanh · 8s có âm thanh gốc)</option>
+            <option value="omni-1.2">omni-1.2 (3–15s · âm thanh gốc)</option>
+            <option value="veo-lite">veo-lite (8s nhanh · âm thanh gốc)</option>
           </select>
         </div>
 

@@ -108,7 +108,7 @@ impl PipelineOrchestrator {
 
     fn effective_gflow(&self, demo_mode: bool) -> GflowRunner {
         if demo_mode && !self.gflow.demo_mode && !self.gflow.has_exec_fn() {
-            GflowRunner::new(true)
+            GflowRunner::new(true).with_bin_dir(self.config.bin_dir.clone())
         } else {
             self.gflow.clone()
         }
@@ -120,17 +120,19 @@ impl PipelineOrchestrator {
         needs_url_download: bool,
     ) -> Option<String> {
         let mut missing = Vec::new();
-        if which::which("ffmpeg").is_err() {
+        if crate::config::find_tool_binary("ffmpeg", Some(&self.config.bin_dir)).is_none() {
             missing.push("ffmpeg");
         }
         if !demo_mode && !self.agy.has_responder() && !self.gflow.has_exec_fn() && !self.gflow.demo_mode {
-            if which::which(&self.gflow.gflow_bin).is_err() {
+            if crate::config::find_tool_binary(&self.gflow.gflow_bin, Some(&self.config.bin_dir)).is_none() {
                 missing.push("gflow-cli");
             }
-            if which::which(&self.agy.bin_name).is_err() {
+            if crate::config::find_tool_binary(&self.agy.bin_name, Some(&self.config.bin_dir)).is_none() {
                 missing.push("agy CLI");
             }
-            if needs_url_download && which::which("yt-dlp").is_err() {
+            if needs_url_download
+                && crate::config::find_tool_binary("yt-dlp", Some(&self.config.bin_dir)).is_none()
+            {
                 missing.push("yt-dlp");
             }
         }

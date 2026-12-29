@@ -109,8 +109,8 @@ pub fn extract_scenes_ffmpeg_sync(
     if !video_path.is_file() {
         return Err(format!("Source video not found: {}", video_path.display()));
     }
-    let ffmpeg = which::which("ffmpeg")
-        .map_err(|_| "ffmpeg is not installed or not on PATH".to_string())?;
+    let ffmpeg = crate::config::find_tool_binary("ffmpeg", None)
+        .ok_or_else(|| "ffmpeg is not installed or not on PATH".to_string())?;
 
     let info = probe_video_sync(video_path)?;
     let duration_sec = info.duration_sec.max(0.5);
