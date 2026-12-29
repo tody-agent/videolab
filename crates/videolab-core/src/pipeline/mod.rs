@@ -10,3 +10,4 @@ pub mod product_lock;
 pub mod prompt_compiler;
 pub mod qa_auditor;
 pub mod script_planner;
+pub mod tool_installer;

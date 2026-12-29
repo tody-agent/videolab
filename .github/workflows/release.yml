@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.2.1)"
         required: false
-        default: "v0.2.0"
+        default: "v0.2.1"
 
 permissions:
   contents: write
@@ -144,6 +144,7 @@ jobs:
           Bản cài đặt **Native 100% (Tauri v2 + Rust)** cho **macOS Universal (Apple Silicon M1–M4 & Intel)** và **Windows 10/11**:
           - **Khởi động tức thì (< 0.3s)** bằng cửa sổ OS WebView gốc (`WKWebView` / `WebView2`) — **không cần mở Google Chrome, không cần Python/.venv**.
           - **Video tự có sẵn âm thanh gốc** từ `omni-1.2` / `veo-lite` — **không cần cài đặt `edge-tts`**, ghép video 1-pass tốc độ cao qua phần cứng GPU.
+          - **Mới trong `v${VERSION}`:** Sửa lỗi nhận diện trạng thái đăng nhập `gflow-cli` (`cookies_present: True`), tự động nạp `PATH` từ Login Shell trên macOS `.app`, và tích hợp nút **Tự động cài công cụ thiếu** (`ffmpeg`, `ffprobe`, `yt-dlp`) + **Đăng nhập Google Flow** 1-click ngay trong tab **Kết nối & Tín dụng** (không cần Homebrew hay mở Terminal).
 
           ### Chọn file tải về
           | Nền tảng | File cài đặt | Cách dùng |
@@ -162,7 +163,7 @@ jobs:
 
           ### Dùng thử ngay không tốn credit
           - Mở ứng dụng → chọn chế độ **Demo nhanh** ở Bước 1 → dán 1 link TikTok bất kỳ → bấm **Tạo video ngay**.
-          - Để tạo video AI thật bằng Google Flow + Antigravity CLI, cài `ffmpeg`, `yt-dlp`, `gflow-cli` (`gflow auth login --browser chrome`) và `agy CLI`, sau đó kiểm tra trạng thái trong tab **Kết nối & Tín dụng**.
+          - Nếu máy chưa có `ffmpeg` / `ffprobe` / `yt-dlp`, chỉ cần vào tab **Kết nối & Tín dụng** → bấm **Tự động cài công cụ thiếu** để tải trọn bộ binary độc lập chỉ với 1 cú nhấp chuột.
           EOF
           sed -i "s/\${VERSION}/${VERSION}/g" /tmp/release_notes.md
 

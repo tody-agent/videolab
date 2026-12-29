@@ -286,6 +286,7 @@ export interface PreflightResult {
   };
   edge_tts?: { installed: boolean };
   rea_video: ToolCheck;
+  installed_tools?: string[];
   settings: AppSettings;
 }
 

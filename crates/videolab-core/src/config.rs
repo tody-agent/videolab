@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub struct AppConfig {
     pub repo_root: PathBuf,
     pub data_dir: PathBuf,
+    pub bin_dir: PathBuf,
     pub db_path: PathBuf,
     pub runs_dir: PathBuf,
     pub characters_dir: PathBuf,
@@ -20,6 +21,7 @@ impl AppConfig {
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         for dir in [
             &self.data_dir,
+            &self.bin_dir,
             self.db_path.parent().unwrap_or(&self.data_dir),
             &self.runs_dir,
             &self.characters_dir,
@@ -36,6 +38,7 @@ impl AppConfig {
         let data_dir = data_dir.as_ref().to_path_buf();
         let repo_root = repo_root.as_ref().to_path_buf();
         Self {
+            bin_dir: data_dir.join("bin"),
             db_path: data_dir.join("videolab.db"),
             runs_dir: data_dir.join("runs"),
             characters_dir: data_dir.join("characters"),
@@ -125,29 +128,122 @@ pub fn load_config(base_dir: Option<&Path>) -> AppConfig {
     AppConfig::from_data_dir(data_dir, repo_root)
 }
 
+fn probe_login_shell_paths() -> Vec<PathBuf> {
+    if cfg!(target_os = "windows") {
+        return Vec::new();
+    }
+    let shell = env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/bin/zsh".to_string()
+            } else {
+                "/bin/sh".to_string()
+            }
+        });
+    let output = std::process::Command::new(&shell)
+        .args(["-lc", "printf '%s' \"$PATH\""])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            env::split_paths(text.trim()).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn find_tool_binary(name: &str, extra_bin_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = extra_bin_dir {
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if cfg!(target_os = "windows") && !name.to_ascii_lowercase().ends_with(".exe") {
+            let with_exe = dir.join(format!("{name}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
+        }
+    }
+    which::which(name).ok()
+}
+
 pub fn augment_runtime_path() -> Vec<PathBuf> {
     let home = home_dir();
+    let default_data_dir = get_default_user_data_dir();
+    let active_data_dir = load_config(None).data_dir;
     let mut candidates = Vec::new();
+
+    // 1. App-managed standalone tools directory + legacy v0.1.x .venv binaries
+    for data_dir in [&active_data_dir, &default_data_dir] {
+        let managed_bin = data_dir.join("bin");
+        let _ = fs::create_dir_all(&managed_bin);
+        candidates.push(managed_bin);
+        if cfg!(target_os = "windows") {
+            candidates.push(data_dir.join(".venv").join("Scripts"));
+        } else {
+            candidates.push(data_dir.join(".venv").join("bin"));
+        }
+    }
+
     if let Ok(exe) = env::current_exe() {
         if let Some(parent) = exe.parent() {
             candidates.push(parent.to_path_buf());
             candidates.push(parent.join("bin"));
         }
     }
+
     if cfg!(target_os = "macos") {
-        candidates.push(PathBuf::from("/opt/homebrew/bin"));
-        candidates.push(PathBuf::from("/opt/homebrew/sbin"));
-        candidates.push(PathBuf::from("/usr/local/bin"));
-        candidates.push(home.join(".local").join("bin"));
-        candidates.push(home.join(".cargo").join("bin"));
+        candidates.extend([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/opt/homebrew/sbin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/local/sbin"),
+            PathBuf::from("/opt/local/bin"),
+            PathBuf::from("/nix/var/nix/profiles/default/bin"),
+            home.join(".nix-profile").join("bin"),
+            home.join(".local").join("bin"),
+            home.join(".cargo").join("bin"),
+            home.join("bin"),
+            home.join(".antigravity").join("bin"),
+            home.join(".local").join("share").join("mise").join("shims"),
+            home.join(".asdf").join("shims"),
+            home.join(".pyenv").join("shims"),
+            home.join("miniconda3").join("bin"),
+            home.join("miniforge3").join("bin"),
+            home.join("anaconda3").join("bin"),
+            PathBuf::from("/opt/miniconda3/bin"),
+            PathBuf::from("/opt/anaconda3/bin"),
+        ]);
     } else if cfg!(target_os = "linux") {
-        candidates.push(home.join(".local").join("bin"));
-        candidates.push(home.join(".cargo").join("bin"));
-        candidates.push(PathBuf::from("/usr/local/bin"));
+        candidates.extend([
+            home.join(".local").join("bin"),
+            home.join(".cargo").join("bin"),
+            home.join("bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/snap/bin"),
+            home.join(".nix-profile").join("bin"),
+            home.join(".local").join("share").join("mise").join("shims"),
+            home.join(".asdf").join("shims"),
+            home.join("miniconda3").join("bin"),
+        ]);
     } else if cfg!(target_os = "windows") {
-        candidates.push(home.join(".local").join("bin"));
-        candidates.push(home.join(".cargo").join("bin"));
+        candidates.extend([
+            home.join(".local").join("bin"),
+            home.join(".cargo").join("bin"),
+            home.join("scoop").join("shims"),
+            home.join("AppData")
+                .join("Local")
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links"),
+        ]);
     }
+
+    // Also merge directories from the user's login shell PATH (vital for macOS GUI .app bundles!)
+    candidates.extend(probe_login_shell_paths());
 
     let current_raw = env::var_os("PATH").unwrap_or_default();
     let current_entries: Vec<PathBuf> = env::split_paths(&current_raw).collect();
@@ -179,9 +275,17 @@ mod tests {
         let cfg = load_config(Some(tmp.path()));
         cfg.ensure_dirs().unwrap();
         assert!(cfg.data_dir.is_dir());
+        assert!(cfg.bin_dir.is_dir());
         assert!(cfg.runs_dir.is_dir());
         assert!(cfg.characters_dir.is_dir());
         assert!(cfg.cache_dir.is_dir());
         assert_eq!(cfg.db_path, tmp.path().join("data").join("videolab.db"));
+
+        let fake_tool = cfg.bin_dir.join("videolab-fake-tool");
+        fs::write(&fake_tool, b"#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            find_tool_binary("videolab-fake-tool", Some(&cfg.bin_dir)),
+            Some(fake_tool)
+        );
     }
 }

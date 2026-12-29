@@ -483,7 +483,7 @@ pub fn build_app_state(config: AppConfig) -> Result<AppState, String> {
     let _ = db.recover_stale_runs();
     let settings = db.get_settings().unwrap_or_default();
     let agy = AgyClient::new(Some(config.cache_dir.join("agy")), settings.agy_model);
-    let gflow = GflowRunner::new(false);
+    let gflow = GflowRunner::new(false).with_bin_dir(config.bin_dir.clone());
     let orchestrator = PipelineOrchestrator::new(config.clone(), db.clone(), agy, gflow);
     Ok(AppState {
         config,
@@ -501,6 +501,8 @@ pub fn create_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/api/health", get(handle_health))
         .route("/api/preflight", get(handle_preflight))
+        .route("/api/preflight/install-tools", post(handle_install_tools))
+        .route("/api/preflight/gflow-login", post(handle_gflow_login))
         .route("/api/settings", get(handle_get_settings).put(handle_put_settings))
         .route("/api/characters", get(handle_list_characters).post(handle_create_character))
         .route("/api/characters/:character_id/media/:kind", get(handle_character_media))
@@ -573,6 +575,73 @@ async fn handle_preflight(
     Ok(Json(result))
 }
 
+async fn handle_install_tools(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let installed =
+        crate::pipeline::tool_installer::install_missing_media_tools(&state.config.bin_dir)
+            .await
+            .map_err(ApiError::internal)?;
+    let settings = state.db.get_settings().map_err(ApiError::internal)?;
+    let mut result = state
+        .orchestrator
+        .gflow
+        .preflight_check(&settings.default_profile, true)
+        .await;
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert(
+            "settings".into(),
+            serde_json::to_value(&settings).unwrap_or(serde_json::Value::Null),
+        );
+        obj.insert(
+            "installed_tools".into(),
+            serde_json::to_value(&installed).unwrap_or_else(|_| serde_json::json!([])),
+        );
+    }
+    Ok(Json(result))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GflowLoginBody {
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+async fn handle_gflow_login(
+    State(state): State<AppState>,
+    req: Request<Body>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let settings = state.db.get_settings().map_err(ApiError::internal)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let parsed: GflowLoginBody = if bytes.is_empty() {
+        GflowLoginBody::default()
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    };
+    let target_profile = parsed
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&settings.default_profile)
+        .to_string();
+
+    crate::pipeline::tool_installer::launch_gflow_browser_login(
+        &target_profile,
+        Some(&state.config.bin_dir),
+    )
+    .map_err(ApiError::bad_request)?;
+    state.orchestrator.gflow.clear_preflight_cache();
+
+    Ok(Json(serde_json::json!({
+        "launched": true,
+        "profile": target_profile,
+        "message": "Đã mở Google Chrome để đăng nhập Google Flow. Sau khi đăng nhập xong, hãy bấm Kiểm tra lại."
+    })))
+}
+
 async fn handle_get_settings(
     State(state): State<AppState>,
 ) -> Result<Json<AppSettings>, ApiError> {
@@ -628,6 +697,7 @@ async fn handle_put_settings(
         .update_settings(&updated)
         .map_err(ApiError::internal)?;
     state.orchestrator.agy.set_model(&saved.agy_model);
+    state.orchestrator.gflow.clear_preflight_cache();
     Ok(Json(saved))
 }
 
