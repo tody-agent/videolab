@@ -114,19 +114,33 @@ impl PipelineOrchestrator {
         }
     }
 
-    fn check_live_readiness(&self) -> Option<String> {
-        if self.agy.has_responder() || self.gflow.has_exec_fn() || self.gflow.demo_mode {
-            return None;
-        }
+    fn check_runtime_readiness(
+        &self,
+        demo_mode: bool,
+        needs_url_download: bool,
+    ) -> Option<String> {
         let mut missing = Vec::new();
-        if which::which(&self.gflow.gflow_bin).is_err() {
-            missing.push("gflow-cli");
+        if which::which("ffmpeg").is_err() {
+            missing.push("ffmpeg");
         }
-        if which::which(&self.agy.bin_name).is_err() {
-            missing.push("agy CLI");
+        if !demo_mode && !self.agy.has_responder() && !self.gflow.has_exec_fn() && !self.gflow.demo_mode {
+            if which::which(&self.gflow.gflow_bin).is_err() {
+                missing.push("gflow-cli");
+            }
+            if which::which(&self.agy.bin_name).is_err() {
+                missing.push("agy CLI");
+            }
+            if needs_url_download && which::which("yt-dlp").is_err() {
+                missing.push("yt-dlp");
+            }
         }
         if missing.is_empty() {
             None
+        } else if demo_mode {
+            Some(format!(
+                "Chưa tìm thấy {} trên máy. Vui lòng vào mục 'Kết nối & Tín dụng' để kiểm tra hoặc cài đặt bản VideoLab Studio mới nhất có tích hợp sẵn FFmpeg.",
+                missing.join(" và ")
+            ))
         } else {
             Some(format!(
                 "Chưa tìm thấy {} trên máy. Vui lòng vào mục 'Kết nối & Tín dụng' để cài đặt và đăng nhập, hoặc chuyển sang chế độ 'Demo nhanh' để trải nghiệm ngay.",
@@ -411,27 +425,40 @@ impl PipelineOrchestrator {
         let settings = self.db.get_settings().unwrap_or_default();
         self.agy.set_model(&settings.agy_model);
 
-        if !demo_mode {
-            if let Some(readiness_err) = self.check_live_readiness() {
-                self.db.update_run(
-                    run_id,
-                    RunPatch {
-                        status: Some("failed".to_string()),
-                        progress_message: Some(readiness_err.clone()),
-                        error: Some(Some(readiness_err.clone())),
-                        ..Default::default()
-                    },
-                )?;
-                self.emit(
-                    run_id,
-                    "error",
-                    &readiness_err,
-                    Some(run.step),
-                    Some("failed"),
-                    serde_json::json!({ "error": readiness_err }),
-                );
-                return Ok(());
-            }
+        let has_uploaded_video = run
+            .source_video_path
+            .as_deref()
+            .map(Path::new)
+            .map(Path::is_file)
+            .unwrap_or(false);
+        let has_custom_photos = run
+            .custom_product_photos
+            .iter()
+            .any(|p| Path::new(p).is_file());
+        let needs_url_download = !demo_mode
+            && !has_uploaded_video
+            && !(has_custom_photos && run.source_url.trim().is_empty())
+            && !run.source_url.trim().is_empty();
+
+        if let Some(readiness_err) = self.check_runtime_readiness(demo_mode, needs_url_download) {
+            self.db.update_run(
+                run_id,
+                RunPatch {
+                    status: Some("failed".to_string()),
+                    progress_message: Some(readiness_err.clone()),
+                    error: Some(Some(readiness_err.clone())),
+                    ..Default::default()
+                },
+            )?;
+            self.emit(
+                run_id,
+                "error",
+                &readiness_err,
+                Some(run.step),
+                Some("failed"),
+                serde_json::json!({ "error": readiness_err }),
+            );
+            return Ok(());
         }
 
         let eff_gflow = self.effective_gflow(demo_mode);

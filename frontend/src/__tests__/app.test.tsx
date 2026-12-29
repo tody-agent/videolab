@@ -848,4 +848,69 @@ describe('VideoLab Cupertino 4-Step Studio', () => {
     expect(normalizeVoicePreset('vi-VN-NamMinhNeural')).toBe('vi_male_natural');
     expect(normalizeVoicePreset('asmr_no_voice')).toBe('asmr_no_voice');
   });
+
+  it('shows inline Step 1 readiness hint with quick Demo and Connections actions when gflow is missing', async () => {
+    const missingGflow: PreflightResult = {
+      ...mockPreflight,
+      ready: false,
+      gflow: { installed: false, path: null, authenticated: false, credits: null, doctor: null, error: null },
+    };
+    vi.stubGlobal(
+      'fetch',
+      mockFetchImplementation((url) => {
+        if (url.startsWith('/api/preflight')) {
+          return new Response(JSON.stringify(missingGflow), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return null;
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByText(/gflow-cli chưa cài/i)).toBeInTheDocument();
+    const demoQuickBtn = screen.getByRole('button', { name: /Dùng thử Demo nhanh/i });
+    const connQuickBtn = screen.getByRole('button', { name: /Mở Kết nối & Tín dụng/i });
+    expect(demoQuickBtn).toBeInTheDocument();
+    expect(connQuickBtn).toBeInTheDocument();
+
+    await user.click(demoQuickBtn);
+    const demoToggle = screen.getByRole('button', { name: /^Demo nhanh$/i });
+    expect(demoToggle).toHaveAttribute('aria-pressed', 'true');
+
+    // Re-open auto mode to verify Connections navigation button
+    await user.click(screen.getByRole('button', { name: /^Tự động$/i }));
+    await user.click(await screen.findByRole('button', { name: /Mở Kết nối & Tín dụng/i }));
+    expect(await screen.findByRole('heading', { name: /Trạng thái công cụ cục bộ/i })).toBeInTheDocument();
+  });
+
+  it('shows ffmpeg missing hint on Step 1 without offering Demo quick-switch', async () => {
+    const missingFfmpeg: PreflightResult = {
+      ...mockPreflight,
+      ready: false,
+      ffmpeg: { installed: false, path: null },
+      ffprobe: { installed: false, path: null },
+    };
+    vi.stubGlobal(
+      'fetch',
+      mockFetchImplementation((url) => {
+        if (url.startsWith('/api/preflight')) {
+          return new Response(JSON.stringify(missingFfmpeg), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return null;
+      }),
+    );
+
+    render(<App />);
+
+    expect(await screen.findByText(/ffmpeg chưa có trên PATH/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Dùng thử Demo nhanh/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Mở Kết nối & Tín dụng/i })).toBeInTheDocument();
+  });
 });

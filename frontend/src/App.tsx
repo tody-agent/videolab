@@ -562,6 +562,8 @@ export default function App() {
               pinnedFormula={pinnedFormula}
               onClearPinnedFormula={() => setPinnedFormula(null)}
               defaultRunMode={settings?.default_run_mode ?? 'auto'}
+              preflight={preflight}
+              onOpenConnections={() => setActiveView('connections')}
               submitting={submittingRun}
               error={runError}
               onSubmit={handleCreateRun}
