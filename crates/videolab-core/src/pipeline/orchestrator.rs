@@ -16,14 +16,38 @@ use std::time::Duration;
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use videolab_forensics::{
-    analyze_video, compare_remake, measure_clip_rms_dbfs_sync, CompareContext, ForensicShot,
-    PlannedShotRef, ReferenceTarget, RemakeComparisonReport, VideoForensicsReport,
+    analyze_video_with_options, compare_remake, measure_clip_rms_dbfs_sync, AsrRunConfig,
+    CompareContext, ForensicShot, ForensicsOptions, PlannedShotRef, ReferenceTarget,
+    RemakeComparisonReport, VideoForensicsReport, ASR_PRIORITY_LANGS,
 };
 
 pub const MAX_STAGE1_RETRIES: usize = 2;
 pub const MAX_EVENT_HISTORY: usize = 200;
 pub const TRACK_A_TIMEOUT_SEC: u64 = 120;
-pub const FORENSICS_TIMEOUT_SEC: u64 = 25;
+pub const FORENSICS_TIMEOUT_SEC: u64 = 45;
+
+pub fn attach_spoken_policy_warnings(comparison: &mut RemakeComparisonReport) {
+    let Some(ref mut ot) = comparison.output_transcript else {
+        return;
+    };
+    let text = ot.full_text.trim();
+    if text.is_empty() {
+        ot.policy_warnings_vi.clear();
+        return;
+    }
+    let violations = policy_filter::check_text_policy(text, None);
+    ot.policy_warnings_vi = violations
+        .into_iter()
+        .map(|v| {
+            let prefix = if v.severity == "hard" {
+                "Phát hiện từ nhạy cảm"
+            } else {
+                "Cảnh báo từ ngữ"
+            };
+            format!("{prefix} (\"{}\"): {}", v.matched_text, v.reason_vi)
+        })
+        .collect();
+}
 
 fn build_known_boundaries(clip_durations: &[f64]) -> Vec<(f64, f64)> {
     let mut cursor = 0.0;
@@ -616,7 +640,9 @@ impl PipelineOrchestrator {
         let mut source_forensics = run.source_forensics.clone();
         if source_forensics.is_none() {
             if let Some(ref src_path) = source_video_path {
-                source_forensics = self.compute_and_store_source_forensics(run_id, src_path).await;
+                source_forensics = self
+                    .compute_and_store_source_forensics(run_id, src_path, demo_mode, &settings.asr_mode)
+                    .await;
             }
         }
 
@@ -632,6 +658,7 @@ impl PipelineOrchestrator {
             let url_a = run.source_url.trim().to_string();
             let learn_dir = run_dir.join("learn");
             let src_forensics_a = source_forensics.clone();
+            let asr_mode_a = settings.asr_mode.clone();
             Some(tokio::spawn(async move {
                 match learner::analyze_reference_video(
                     &src_vid,
@@ -642,6 +669,7 @@ impl PipelineOrchestrator {
                     &learn_dir,
                     demo_mode,
                     src_forensics_a.as_ref(),
+                    &asr_mode_a,
                 )
                 .await
                 {
@@ -1423,6 +1451,7 @@ impl PipelineOrchestrator {
                 &voice_preset,
                 asm_info.bgm_applied,
                 skipped_ingest,
+                demo_mode,
             )
             .await;
 
@@ -1510,6 +1539,7 @@ impl PipelineOrchestrator {
                     &voice_preset,
                     retry_asm_info.bgm_applied,
                     skipped_ingest,
+                    demo_mode,
                 )
                 .await;
 
@@ -2259,6 +2289,7 @@ impl PipelineOrchestrator {
                     &voice_preset,
                     asm_info.bgm_applied,
                     is_skipped_ingest(&run),
+                    demo_mode,
                 )
                 .await;
 
@@ -2450,11 +2481,28 @@ impl PipelineOrchestrator {
         &self,
         run_id: &str,
         source_video_path: &Path,
+        demo_mode: bool,
+        asr_mode: &str,
     ) -> Option<VideoForensicsReport> {
         let sp = source_video_path.to_path_buf();
+        let use_asr = !demo_mode && asr_mode != "off";
+        let models_dir = self.config.models_dir.clone();
         let analyzed = tokio::time::timeout(
             Duration::from_secs(FORENSICS_TIMEOUT_SEC),
-            tokio::task::spawn_blocking(move || analyze_video(&sp, None)),
+            tokio::task::spawn_blocking(move || {
+                let opts = if use_asr {
+                    ForensicsOptions {
+                        asr: Some(AsrRunConfig {
+                            models_dir: &models_dir,
+                            preferred_languages: ASR_PRIORITY_LANGS,
+                            fallback_language: None,
+                        }),
+                    }
+                } else {
+                    ForensicsOptions::default()
+                };
+                analyze_video_with_options(&sp, None, &opts)
+            }),
         )
         .await;
 
@@ -2477,15 +2525,31 @@ impl PipelineOrchestrator {
             }
         };
 
+        let transcript = report.audio.as_ref().and_then(|a| a.transcript.as_ref());
+        let early_source_language = match self.db.get_run(run_id) {
+            Ok(Some(curr)) if curr.source_language.trim().is_empty() => {
+                learner::clear_detected_language(&report).map(str::to_string)
+            }
+            _ => None,
+        };
+
         if let Err(e) = self.db.update_run(
             run_id,
             RunPatch {
                 source_forensics: Some(Some(report.clone())),
+                source_language: early_source_language,
                 ..Default::default()
             },
         ) {
             tracing::warn!(run_id, "failed persisting source_forensics: {e}");
         }
+
+        let detected_language = transcript.and_then(|t| t.detected_language.as_deref());
+        let asr_status = transcript.map(|t| t.status);
+        let transcript_preview = transcript
+            .map(|t| t.full_text.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(160).collect::<String>());
 
         self.emit(
             run_id,
@@ -2502,6 +2566,9 @@ impl PipelineOrchestrator {
                 "avg_shot_sec": report.avg_shot_sec,
                 "has_audio": report.has_audio,
                 "analysis_ms": report.analysis_ms,
+                "detected_language": detected_language,
+                "asr_status": asr_status,
+                "transcript_preview": transcript_preview,
             }),
         );
         Some(report)
@@ -2520,12 +2587,29 @@ impl PipelineOrchestrator {
         voice_preset: &str,
         bgm_enabled: bool,
         skipped_ingest: bool,
+        demo_mode: bool,
     ) -> Option<(VideoForensicsReport, RemakeComparisonReport)> {
         let known_boundaries = build_known_boundaries(clip_durations);
         let mp4_clone = final_mp4.to_path_buf();
+        let asr_mode = self.db.get_settings().unwrap_or_default().asr_mode;
+        let use_asr = !demo_mode && asr_mode != "off" && voice_preset != "asmr_no_voice";
+        let models_dir = self.config.models_dir.clone();
         let analyzed = tokio::time::timeout(
             Duration::from_secs(FORENSICS_TIMEOUT_SEC),
-            tokio::task::spawn_blocking(move || analyze_video(&mp4_clone, Some(&known_boundaries))),
+            tokio::task::spawn_blocking(move || {
+                let opts = if use_asr {
+                    ForensicsOptions {
+                        asr: Some(AsrRunConfig {
+                            models_dir: &models_dir,
+                            preferred_languages: ASR_PRIORITY_LANGS,
+                            fallback_language: Some("vi"),
+                        }),
+                    }
+                } else {
+                    ForensicsOptions::default()
+                };
+                analyze_video_with_options(&mp4_clone, Some(&known_boundaries), &opts)
+            }),
         )
         .await;
 
@@ -2594,7 +2678,7 @@ impl PipelineOrchestrator {
                 duration_sec: s.duration_sec,
                 camera_angle: s.camera_angle.clone(),
                 has_script: !s.script_vi.trim().is_empty(),
-                script_vi: String::new(),
+                script_vi: s.script_vi.clone(),
             })
             .collect();
         let target = if !skipped_ingest {
@@ -2617,7 +2701,8 @@ impl PipelineOrchestrator {
             bgm_enabled,
             raw_clip_rms_dbfs: &raw_clip_rms_dbfs,
         };
-        let comparison = compare_remake(target, &output_report, &ctx);
+        let mut comparison = compare_remake(target, &output_report, &ctx);
+        attach_spoken_policy_warnings(&mut comparison);
         Some((output_report, comparison))
     }
 
@@ -2672,6 +2757,7 @@ impl PipelineOrchestrator {
         voice_preset: &str,
         bgm_enabled: bool,
         skipped_ingest: bool,
+        demo_mode: bool,
     ) -> Option<RemakeComparisonReport> {
         let Some((output_report, comparison)) = self
             .compute_output_forensics(
@@ -2685,6 +2771,7 @@ impl PipelineOrchestrator {
                 voice_preset,
                 bgm_enabled,
                 skipped_ingest,
+                demo_mode,
             )
             .await
         else {
@@ -2972,6 +3059,7 @@ mod tests {
                 "vi_female_natural",
                 false,
                 false,
+                false,
             )
             .await;
         assert!(res.is_none());
@@ -2980,4 +3068,196 @@ mod tests {
         assert!(reloaded.output_forensics.is_none());
         assert!(reloaded.forensics_comparison.is_none());
     }
+
+    #[tokio::test]
+    async fn test_demo_mode_skips_asr_even_when_models_dir_populated() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = load_config(Some(tmp.path()));
+        cfg.ensure_dirs().unwrap();
+        // Fake non-empty files: if ASR ran in demo mode, loading them would fail/attach transcript.
+        fs::write(cfg.models_dir.join("silero_vad.onnx"), b"fake-vad").unwrap();
+        fs::write(cfg.models_dir.join("tinylid.bin"), b"fake-lid").unwrap();
+        fs::write(cfg.models_dir.join("vi.tzf"), b"fake-vi").unwrap();
+
+        let state = crate::server::build_app_state(cfg).unwrap();
+        let app = crate::server::create_router(state.clone());
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"source_url":"https://www.tiktok.com/@shop/video/99887766","run_mode":"demo"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let cr_bytes = create_resp.into_body().collect().await.unwrap().to_bytes();
+        let cr_json: serde_json::Value = serde_json::from_slice(&cr_bytes).unwrap();
+        let run_id = cr_json["id"].as_str().unwrap().to_string();
+
+        for _ in 0..300 {
+            let r = state.db.get_run(&run_id).unwrap().unwrap();
+            if r.status == "completed" {
+                break;
+            }
+            assert_ne!(r.status, "failed", "Demo run failed: {:?}", r.error);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let finished = state.db.get_run(&run_id).unwrap().unwrap();
+        assert_eq!(finished.status, "completed");
+        assert!(finished
+            .source_forensics
+            .as_ref()
+            .and_then(|f| f.audio.as_ref())
+            .and_then(|a| a.transcript.as_ref())
+            .is_none());
+        assert!(finished
+            .output_forensics
+            .as_ref()
+            .and_then(|f| f.audio.as_ref())
+            .and_then(|a| a.transcript.as_ref())
+            .is_none());
+        assert!(finished
+            .forensics_comparison
+            .as_ref()
+            .and_then(|c| c.output_transcript.as_ref())
+            .is_none());
+
+        let exp_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/runs/{run_id}/export"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"allow_warning":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp_resp.status(), StatusCode::OK);
+        let exp_bytes = exp_resp.into_body().collect().await.unwrap().to_bytes();
+        let exp_json: serde_json::Value = serde_json::from_slice(&exp_bytes).unwrap();
+        assert_eq!(exp_json["win_score_delta"], serde_json::json!(2));
+        assert_eq!(FORENSICS_TIMEOUT_SEC, 45);
+    }
+
+    #[test]
+    fn test_attach_spoken_policy_warnings_populates_output_transcript() {
+        use videolab_forensics::{AsrStatus, OutputTranscriptComparison};
+
+        let mut cmp = RemakeComparisonReport {
+            compared_against: videolab_forensics::ComparedAgainst::SourceVideo,
+            overall_match_score: 70,
+            pacing_score: 70,
+            camera_motion_score: 70,
+            audio_score: Some(70),
+            source_avg_shot_sec: 3.0,
+            output_avg_shot_sec: 3.0,
+            source_bpm: None,
+            output_bpm: None,
+            source_speech_ratio: Some(0.5),
+            output_speech_ratio: Some(0.5),
+            shot_rows: Vec::new(),
+            anomalies: Vec::new(),
+            output_transcript: Some(OutputTranscriptComparison {
+                status: AsrStatus::Ok,
+                detected_language: Some("vi".to_string()),
+                language_confidence: Some(0.95),
+                full_text: "Serum này cam kết trị dứt điểm 100% nám".to_string(),
+                script_coverage_ratio: Some(0.6),
+                policy_warnings_vi: Vec::new(),
+                note_vi: None,
+            }),
+        };
+
+        attach_spoken_policy_warnings(&mut cmp);
+        let warnings = &cmp.output_transcript.as_ref().unwrap().policy_warnings_vi;
+        assert!(!warnings.is_empty(), "expected non-empty policy_warnings_vi");
+        let joined = warnings.join(" | ").to_lowercase();
+        assert!(
+            joined.contains("trị dứt điểm") || joined.contains("100%"),
+            "expected warnings to mention matched phrases, got: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_source_forensics_ready_event_includes_asr_fields_when_non_demo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = load_config(Some(tmp.path()));
+        cfg.ensure_dirs().unwrap();
+        let db = Database::open(&cfg.db_path, Some(cfg.characters_dir.clone()), true).unwrap();
+        let agy = AgyClient::new(Some(cfg.cache_dir.join("agy")), "");
+        let gflow = GflowRunner::new(false);
+        let orch = PipelineOrchestrator::new(cfg.clone(), db.clone(), agy, gflow);
+
+        let rec = RunRecord::default();
+        db.create_run(&rec).unwrap();
+
+        let av_mp4 = tmp.path().join("src_av.mp4");
+        let ffmpeg = crate::config::find_tool_binary("ffmpeg", None).unwrap();
+        let status = std::process::Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x284:rate=8:duration=1.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&av_mp4)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let rep = orch
+            .compute_and_store_source_forensics(&rec.id, &av_mp4, false, "parallel")
+            .await
+            .expect("source forensics should succeed");
+        assert_eq!(
+            rep.audio
+                .as_ref()
+                .and_then(|a| a.transcript.as_ref())
+                .map(|t| t.status),
+            Some(videolab_forensics::AsrStatus::ModelNotInstalled)
+        );
+        let evs = orch.get_event_history(&rec.id);
+        let ev = evs
+            .iter()
+            .find(|e| e.event_type == "source_forensics_ready")
+            .expect("source_forensics_ready event emitted");
+        assert!(ev.data.get("detected_language").is_some());
+        assert_eq!(
+            ev.data.get("asr_status"),
+            Some(&serde_json::json!("model_not_installed"))
+        );
+        assert!(ev.data.get("transcript_preview").is_some());
+    }
 }
+

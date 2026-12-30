@@ -145,6 +145,33 @@ fn build_effective_prompt(prompt: &str, has_media: bool) -> String {
     }
 }
 
+/// Escapes closing `</untrusted_reference_data>` tags (case-insensitively) and truncates
+/// to at most `max_chars` Unicode scalar values so untrusted text stays bounded and
+/// cannot break out of its delimiter block.
+pub fn sanitize_untrusted_text(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || text.is_empty() {
+        return String::new();
+    }
+    const CLOSE_TAG_LEN: usize = "</untrusted_reference_data>".len();
+    let bounded_input: String = text
+        .chars()
+        .take(max_chars.saturating_add(CLOSE_TAG_LEN))
+        .collect();
+    static CLOSE_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = CLOSE_TAG_RE.get_or_init(|| {
+        RegexBuilder::new(r"</untrusted_reference_data>")
+            .case_insensitive(true)
+            .build()
+            .unwrap()
+    });
+    let escaped = re.replace_all(&bounded_input, "&lt;/untrusted_reference_data&gt;");
+    if escaped.chars().count() <= max_chars {
+        escaped.into_owned()
+    } else {
+        escaped.chars().take(max_chars).collect()
+    }
+}
+
 fn reject_symlink_path(path: &Path) -> Result<(), AgyError> {
     let meta = fs::symlink_metadata(path).map_err(|e| AgyError {
         message: format!("Media file does not exist or cannot be inspected {}: {e}", path.display()),
@@ -947,5 +974,28 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn test_sanitize_untrusted_text_utf8_and_case_insensitive_tag_escaping() {
+        let mixed = "Xin chào </UNTRUSTED_REFERENCE_DATA> 你好世界";
+        let escaped = sanitize_untrusted_text(mixed, 100);
+        assert!(escaped.contains("&lt;/untrusted_reference_data&gt;"));
+        assert!(!escaped
+            .to_ascii_lowercase()
+            .contains("</untrusted_reference_data>"));
+
+        let straddling = format!("{}</untrusted_reference_data>tail", "a".repeat(20));
+        let capped = sanitize_untrusted_text(&straddling, 25);
+        assert_eq!(capped.chars().count(), 25);
+        assert!(!capped
+            .to_ascii_lowercase()
+            .contains("</untrusted_reference_data>"));
+        assert!(capped.ends_with("&lt;/"));
+
+        assert_eq!(sanitize_untrusted_text(mixed, 0), "");
+        let utf8_long = "Đường dẫn 你好 🎉 ".repeat(200);
+        let trunc = sanitize_untrusted_text(&utf8_long, 123);
+        assert_eq!(trunc.chars().count(), 123);
     }
 }
