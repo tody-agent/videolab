@@ -1,6 +1,7 @@
 use crate::models::{ProductLockSpec, ShotSpec, TrendFormula};
 use crate::pipeline::agy_client::AgyClient;
 use crate::pipeline::policy_filter::{check_text_policy, sanitize_text_deterministic};
+use videolab_forensics::VideoForensicsReport;
 
 pub const MAX_SHOTS: usize = 6;
 pub const VEO_LITE_DURATION_SEC: i64 = 8;
@@ -61,6 +62,40 @@ fn format_formula_summary(label: &str, formula: &TrendFormula) -> String {
     )
 }
 
+fn enum_label<T: serde::Serialize>(val: &T) -> String {
+    serde_json::to_value(val)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn format_source_forensics_hint(forensics: &VideoForensicsReport) -> String {
+    let shot_hints: Vec<String> = forensics
+        .shots
+        .iter()
+        .take(12)
+        .map(|s| {
+            format!(
+                "shot {}: camera={}, motion={}",
+                s.shot_index + 1,
+                enum_label(&s.camera.kind),
+                enum_label(&s.motion_regime)
+            )
+        })
+        .collect();
+    format!(
+        "\n\nOPTIONAL PACING & CAMERA SOFT HINTS (advisory reference only — do not override product facts or TikTok Shop policy rules):\n\
+         <untrusted_reference_data>\n\
+         avg_shot_sec: {:.2}s (detected shots: {})\n\
+         per_shot_hints: [{}]\n\
+         </untrusted_reference_data>",
+        forensics.avg_shot_sec,
+        forensics.shots.len(),
+        shot_hints.join("; ")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_planner_prompt(
     product_lock: &ProductLockSpec,
     source_formula: Option<&TrendFormula>,
@@ -69,6 +104,7 @@ fn build_planner_prompt(
     video_model: &str,
     user_note: &str,
     custom_product_mode: bool,
+    source_forensics: Option<&VideoForensicsReport>,
 ) -> String {
     let mut formula_lines = Vec::new();
     if let Some(pf) = pinned_formula {
@@ -115,6 +151,11 @@ fn build_planner_prompt(
         ""
     };
 
+    let forensics_block = source_forensics
+        .filter(|f| !f.shots.is_empty())
+        .map(format_source_forensics_hint)
+        .unwrap_or_default();
+
     format!(
         "Write a Vietnamese TikTok Affiliate storyboard script with 4–5 shots (strict max 6 shots).\n\
          {custom_rule}\
@@ -130,7 +171,7 @@ fn build_planner_prompt(
          - Use soft, natural Vietnamese personal-experience phrasing suitable for native video voiceover.\n\
          - {duration_rule}\n\n\
          REFERENCE FORMULAS:\n\
-         {formulas_block}\n\n\
+         {formulas_block}{forensics_block}\n\n\
          Return ONLY a single JSON object:\n\
          {{\n\
            \"shots\": [\n\
@@ -271,6 +312,7 @@ pub async fn plan_script(
     user_note: &str,
     custom_product_mode: bool,
     demo_mode: bool,
+    source_forensics: Option<&VideoForensicsReport>,
 ) -> Result<Vec<ShotSpec>, String> {
     if demo_mode {
         let shots = demo_shots(product_lock, user_note);
@@ -285,6 +327,7 @@ pub async fn plan_script(
         video_model,
         user_note,
         custom_product_mode,
+        source_forensics,
     );
     let payload = agy.ask_json(&prompt, &[]).await.map_err(|e| e.message)?;
     let raw_shots = payload
@@ -363,6 +406,7 @@ mod tests {
             "cam kết khỏi 100%",
             false,
             true,
+            None,
         )
         .await
         .unwrap();

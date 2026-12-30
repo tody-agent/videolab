@@ -4,6 +4,7 @@ use crate::pipeline::policy_filter::check_text_policy;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use videolab_forensics::RemakeComparisonReport;
 
 pub const PRODUCT_IDENTITY_THRESHOLD: f64 = 90.0;
 pub const LABEL_LEGIBILITY_THRESHOLD: f64 = 85.0;
@@ -441,12 +442,89 @@ pub fn evaluate_stage2(
     }
 }
 
+fn enum_label<T: serde::Serialize>(val: &T) -> String {
+    serde_json::to_value(val)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+pub fn format_comparison_context_for_prompt(comparison: &RemakeComparisonReport) -> String {
+    let mut lines = vec![
+        format!("compared_against: {}", enum_label(&comparison.compared_against)),
+        format!(
+            "scores: overall={}/100, pacing={}/100, camera_motion={}/100, audio={}",
+            comparison.overall_match_score,
+            comparison.pacing_score,
+            comparison.camera_motion_score,
+            comparison
+                .audio_score
+                .map(|s| format!("{s}/100"))
+                .unwrap_or_else(|| "n/a".to_string())
+        ),
+        format!(
+            "avg_shot_sec: source={:.2}s, output={:.2}s",
+            comparison.source_avg_shot_sec, comparison.output_avg_shot_sec
+        ),
+        format!(
+            "bpm: source={}, output={}",
+            comparison
+                .source_bpm
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "n/a".to_string()),
+            comparison
+                .output_bpm
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "n/a".to_string())
+        ),
+        format!(
+            "speech_ratio: source={}, output={}",
+            comparison
+                .source_speech_ratio
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "n/a".to_string()),
+            comparison
+                .output_speech_ratio
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "n/a".to_string())
+        ),
+    ];
+
+    if comparison.anomalies.is_empty() {
+        lines.push("anomalies: none".to_string());
+    } else {
+        lines.push("anomalies:".to_string());
+        for a in &comparison.anomalies {
+            let shot_lbl = a
+                .shot_index
+                .map(|i| format!("shot {}", i + 1))
+                .unwrap_or_else(|| "overall".to_string());
+            let safe_msg = a
+                .message_vi
+                .replace("</untrusted_reference_data>", "&lt;/untrusted_reference_data&gt;");
+            lines.push(format!(
+                "- [{}] {} ({}): {}",
+                enum_label(&a.severity),
+                enum_label(&a.code),
+                shot_lbl,
+                safe_msg
+            ));
+        }
+    }
+
+    format!(
+        "<untrusted_reference_data>\n{}\n</untrusted_reference_data>",
+        lines.join("\n")
+    )
+}
+
 pub async fn audit_video_stage2(
     final_mp4: &Path,
     srt_text: &str,
     product_lock: &ProductLockSpec,
     agy: &AgyClient,
     demo_mode: bool,
+    comparison: Option<&RemakeComparisonReport>,
 ) -> Result<QaStage2Result, String> {
     let plain_srt = extract_srt_plain_text(srt_text);
     let has_hard = check_text_policy(&plain_srt, None)
@@ -498,11 +576,19 @@ pub async fn audit_video_stage2(
         "exact_label_text": product_lock.exact_label_text,
         "immutable_invariants": product_lock.immutable_invariants,
     });
+    let comparison_section = comparison
+        .map(|cmp| {
+            format!(
+                "\n\nInformational quantitative forensics comparison (reference only — DO NOT mark audio_policy_clean=false, watermark_free=false, or fail policy/QA solely from quantitative drift or anomalies listed below):\n{}",
+                format_comparison_context_for_prompt(cmp)
+            )
+        })
+        .unwrap_or_default();
     let prompt = format!(
         "You are VideoLab's Final Stage-2 Video & TikTok Shop Policy QA Auditor.\n\
          Watch and listen to the entire final 9:16 video (including its native spoken/ambient audio) from start to finish.\n\
          Product lock:\n{}\n\n\
-         Subtitle SRT transcript:\n{srt_text}\n\n\
+         Subtitle SRT transcript:\n{srt_text}{comparison_section}\n\n\
          Return ONLY a JSON object with keys:\n\
          - temporal_product_consistency (boolean)\n\
          - temporal_consistency (0-100; >=85 passes)\n\
@@ -519,3 +605,83 @@ pub async fn audit_video_stage2(
     let raw = agy.ask_json(&prompt, &media).await.map_err(|e| e.message)?;
     Ok(evaluate_stage2(&raw, srt_text))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use videolab_forensics::{
+        AnomalyCode, AnomalySeverity, ComparedAgainst, ForensicAnomaly, RemakeComparisonReport,
+    };
+
+    #[tokio::test]
+    async fn test_qa_stage2_keeps_forensics_anomalies_informational_only() {
+        let comparison = RemakeComparisonReport {
+            compared_against: ComparedAgainst::SourceVideo,
+            overall_match_score: 42,
+            pacing_score: 40,
+            camera_motion_score: 35,
+            audio_score: Some(50),
+            source_avg_shot_sec: 2.0,
+            output_avg_shot_sec: 4.5,
+            source_bpm: Some(120.0),
+            output_bpm: Some(90.0),
+            source_speech_ratio: Some(0.65),
+            output_speech_ratio: Some(0.1),
+            shot_rows: Vec::new(),
+            anomalies: vec![
+                ForensicAnomaly {
+                    code: AnomalyCode::FrozenClip,
+                    shot_index: Some(0),
+                    severity: AnomalySeverity::Warn,
+                    message_vi: "Cảnh 1 có tỷ lệ khung hình đứng cao.".to_string(),
+                },
+                ForensicAnomaly {
+                    code: AnomalyCode::SilentSpeechClip,
+                    shot_index: Some(1),
+                    severity: AnomalySeverity::Warn,
+                    message_vi: "Cảnh 2 có thoại nhưng âm lượng rất nhỏ.".to_string(),
+                },
+                ForensicAnomaly {
+                    code: AnomalyCode::PacingDrift,
+                    shot_index: None,
+                    severity: AnomalySeverity::Warn,
+                    message_vi: "Nhịp cắt lệch so với video mẫu.".to_string(),
+                },
+                ForensicAnomaly {
+                    code: AnomalyCode::CameraMismatch,
+                    shot_index: Some(2),
+                    severity: AnomalySeverity::Info,
+                    message_vi: "Chuyển động máy quay cảnh 3 khác video mẫu.".to_string(),
+                },
+            ],
+        };
+
+        let ctx = format_comparison_context_for_prompt(&comparison);
+        assert!(ctx.contains("<untrusted_reference_data>"));
+        assert!(ctx.contains("</untrusted_reference_data>"));
+        assert!(ctx.contains("frozen_clip"));
+        assert!(ctx.contains("silent_speech_clip"));
+        assert!(ctx.contains("pacing_drift"));
+        assert!(ctx.contains("camera_mismatch"));
+        assert!(ctx.contains("Cảnh 1 có tỷ lệ khung hình đứng cao."));
+
+        let lock = ProductLockSpec::default();
+        let agy = AgyClient::new(None, "");
+        let qa2 = audit_video_stage2(
+            Path::new("nonexistent_demo.mp4"),
+            "1\n00:00:00,000 --> 00:00:02,000\nXem nhanh em serum này nha.\n",
+            &lock,
+            &agy,
+            true,
+            Some(&comparison),
+        )
+        .await
+        .expect("demo audit_video_stage2 should succeed");
+
+        assert!(qa2.passed);
+        assert!(!qa2.hard_blocked);
+        assert!(!qa2.has_soft_warnings);
+        assert_eq!(qa2.retry_route, "none");
+    }
+}
+

@@ -19,7 +19,9 @@ regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 sha1 = "0.10"
+sha2 = "0.10"
 hex = "0.4"
+videolab-forensics = { path = "../videolab-forensics" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
 ab_glyph = "0.2"
 zip = { version = "2", default-features = false, features = ["deflate"] }

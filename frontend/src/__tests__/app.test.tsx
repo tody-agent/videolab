@@ -3,18 +3,23 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App';
 import { normalizeVoicePreset, resolveApiUrl, subscribeRunEvents } from '../api/client';
+import { ConnectionsView } from '../components/ConnectionsView';
 import { RecentRunsPopover } from '../components/RecentRunsPopover';
 import { ShotEditorDialog } from '../components/ShotEditorDialog';
+import { Step2Learn } from '../components/Step2Learn';
 import { Step4AuditExport } from '../components/Step4AuditExport';
+import { TrendLibraryView } from '../components/TrendLibraryView';
 import type {
   AppSettings,
   CharacterProfile,
   PreflightResult,
   QaFixRule,
+  RemakeComparisonReport,
   RunDetail,
   RunSummary,
   ShotSpec,
   TrendFormula,
+  VideoForensicsReport,
 } from '../types';
 
 const mockCharacters: CharacterProfile[] = [
@@ -996,5 +1001,269 @@ describe('VideoLab Cupertino 4-Step Studio', () => {
       await screen.findByText(/Đã tự động tải và cài đặt: ffmpeg, ffprobe, yt-dlp/i),
     ).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Tự động cài công cụ thiếu/i })).not.toBeInTheDocument();
+  });
+
+  const sampleForensicsReport: VideoForensicsReport = {
+    schema_version: 1,
+    duration_sec: 9.0,
+    width: 1080,
+    height: 1920,
+    fps: 30,
+    has_audio: true,
+    truncated: false,
+    avg_shot_sec: 4.5,
+    transition_counts: { start: 1, fade_black: 1 },
+    production_guess: {
+      kind: 'live_action',
+      confidence: 0.86,
+      evidence_vi: ['Độ nhiễu cảm biến ổn định phù hợp quay thật.'],
+    },
+    audio: {
+      duration_sec: 9.0,
+      rms_dbfs: -16.2,
+      peak_dbfs: -1.4,
+      silent_ratio: 0.08,
+      speech_ratio: 0.72,
+      voice_segments: [{ start_sec: 0.2, end_sec: 6.7 }],
+      music_present: true,
+      bpm: 124,
+      beat_times_sec: [0.5, 1.0, 1.5],
+      beat_sync_ratio: 0.75,
+      sfx_hits: [{ t_sec: 4.5, kind: 'whoosh', strength: 0.8, near_cut: true }],
+    },
+    candidate_frames: [
+      { timestamp_sec: 1.2, shot_index: 0, sharpness: 142.5, safe_zone_score: 0.91, motion_blur_penalty: 0.05 },
+    ],
+    shots: [
+      {
+        shot_index: 0,
+        start_sec: 0,
+        end_sec: 4.5,
+        duration_sec: 4.5,
+        transition_in: 'start',
+        camera: { kind: 'push_in', net_zoom_pct: 8.4, pan_x_pct: 0.2, pan_y_pct: -0.1, stability_score: 0.92 },
+        motion_regime: 'anchored_pose',
+        dup_frame_ratio: 0.02,
+        spatial: {
+          sharpness: 140.2,
+          noise_sigma: 2.1,
+          flat_ratio: 0.12,
+          palette95: 48,
+          saturation: 0.44,
+          safe_zone_clean_score: 0.9,
+        },
+        has_speech: true,
+        rms_dbfs: -15.8,
+        peak_frame_sec: 1.2,
+      },
+      {
+        shot_index: 1,
+        start_sec: 4.5,
+        end_sec: 9.0,
+        duration_sec: 4.5,
+        transition_in: 'fade_black',
+        camera: { kind: 'static', net_zoom_pct: 0.3, pan_x_pct: 0.0, pan_y_pct: 0.0, stability_score: 0.98 },
+        motion_regime: 'articulated_action',
+        dup_frame_ratio: 0.04,
+        spatial: {
+          sharpness: 128.7,
+          noise_sigma: 2.3,
+          flat_ratio: 0.15,
+          palette95: 52,
+          saturation: 0.41,
+          safe_zone_clean_score: 0.87,
+        },
+        has_speech: false,
+        rms_dbfs: -18.5,
+        peak_frame_sec: 6.1,
+      },
+    ],
+    analysis_ms: 412,
+    warnings: [],
+  };
+
+  const sampleComparisonReport: RemakeComparisonReport = {
+    compared_against: 'source_video',
+    overall_match_score: 92,
+    pacing_score: 90,
+    camera_motion_score: 88,
+    audio_score: 96,
+    source_avg_shot_sec: 4.5,
+    output_avg_shot_sec: 4.7,
+    source_bpm: 124,
+    output_bpm: 122,
+    source_speech_ratio: 0.72,
+    output_speech_ratio: 0.7,
+    shot_rows: [
+      {
+        shot_index: 0,
+        source_camera: 'push_in',
+        output_camera: 'push_in',
+        source_duration_sec: 4.5,
+        output_duration_sec: 4.6,
+        dup_frame_ratio: 0.03,
+        rms_dbfs: -16.1,
+        status: 'match',
+        note_vi: 'Nhịp và chuyển động khớp tốt.',
+      },
+      {
+        shot_index: 1,
+        source_camera: 'static',
+        output_camera: 'static',
+        source_duration_sec: 4.5,
+        output_duration_sec: 4.8,
+        dup_frame_ratio: 0.84,
+        rms_dbfs: -52.0,
+        status: 'warn',
+        note_vi: 'Cảnh hơi ít chuyển động và âm lượng thấp.',
+      },
+    ],
+    anomalies: [
+      {
+        code: 'frozen_clip',
+        shot_index: 1,
+        severity: 'warn',
+        message_vi: 'Cảnh 2 có tỷ lệ lặp khung hình cao (84%).',
+      },
+      {
+        code: 'silent_speech_clip',
+        shot_index: null,
+        severity: 'info',
+        message_vi: 'Đoạn có thoại cần kiểm tra lại âm lượng gốc.',
+      },
+    ],
+  };
+
+  it('opens ForensicsDetailDialog from Step2Learn with metrics, audio strip, and Vietnamese shot labels', async () => {
+    const showModalSpy = vi.spyOn(HTMLDialogElement.prototype, 'showModal');
+    const closeSpy = vi.spyOn(HTMLDialogElement.prototype, 'close');
+    const user = userEvent.setup();
+
+    const loadingRun = makeRunDetail({ active: true, source_forensics: null });
+    const { rerender, container } = render(
+      <Step2Learn run={loadingRun} onGoToStep3={vi.fn()} onOpenLibrary={vi.fn()} />,
+    );
+    const loadingBtn = screen.getByRole('button', { name: /Đang đo thông số\.\.\./i });
+    expect(loadingBtn).toBeDisabled();
+
+    const readyRun = makeRunDetail({ active: false, source_forensics: sampleForensicsReport });
+    rerender(<Step2Learn run={readyRun} onGoToStep3={vi.fn()} onOpenLibrary={vi.fn()} />);
+
+    const openBtn = screen.getByRole('button', { name: /Xem mổ xẻ chi tiết/i });
+    expect(openBtn).toBeEnabled();
+    await user.click(openBtn);
+
+    const dialog = container.querySelector('dialog');
+    expect(dialog).not.toBeNull();
+    expect(dialog).toHaveAttribute('closedby', 'any');
+    expect(dialog).not.toHaveAttribute('role');
+    expect(dialog).not.toHaveAttribute('aria-modal');
+    expect(showModalSpy).toHaveBeenCalledTimes(1);
+
+    const scope = within(dialog!);
+    expect(scope.getByText(/4\.5s\/cảnh/i)).toBeInTheDocument();
+    expect(scope.getByText(/124 BPM/i)).toBeInTheDocument();
+    expect(scope.getByText(/75%/i)).toBeInTheDocument();
+    expect(scope.getByText('Quay thật')).toBeInTheDocument();
+    expect(scope.getByText(/-16\.2 dBFS/i)).toBeInTheDocument();
+    expect(scope.getByText(/Đẩy vào/i)).toBeInTheDocument();
+    expect(scope.getByRole('cell', { name: 'Mờ đen' })).toBeInTheDocument();
+
+    const rows = scope.getAllByRole('row');
+    expect(rows.length).toBeGreaterThanOrEqual(3); // 1 header + 2 shots
+
+    await user.click(scope.getByRole('button', { name: /^Đóng$/i }));
+    expect(closeSpy).toHaveBeenCalled();
+  });
+
+  it('shows Chi tiết mổ xẻ only on TrendLibraryView cards with forensics data', async () => {
+    const showModalSpy = vi.spyOn(HTMLDialogElement.prototype, 'showModal');
+    const user = userEvent.setup();
+    const formulas: TrendFormula[] = [
+      { ...mockFormulas[0], id: 'frm_with_forensics', title: 'Công thức có mổ xẻ', forensics: sampleForensicsReport },
+      { ...mockFormulas[0], id: 'frm_legacy', title: 'Công thức cũ', forensics: null },
+    ];
+
+    const { container } = render(
+      <TrendLibraryView
+        formulas={formulas}
+        qaRules={mockRules}
+        onApplyFormula={vi.fn()}
+        onRefreshRules={vi.fn()}
+      />,
+    );
+
+    const detailButtons = screen.getAllByRole('button', { name: /Chi tiết mổ xẻ/i });
+    expect(detailButtons).toHaveLength(1);
+
+    await user.click(detailButtons[0]);
+    expect(showModalSpy).toHaveBeenCalledTimes(1);
+
+    const dialog = container.querySelector('dialog');
+    expect(dialog).not.toBeNull();
+    expect(within(dialog!).getByText(/Công thức có mổ xẻ/i)).toBeInTheDocument();
+    expect(within(dialog!).getByText(/Đẩy vào/i)).toBeInTheDocument();
+  });
+
+  it('opens RemakeCompareDialog from Step4AuditExport with match badge, 3 pillars, anomalies, and Sửa Cảnh 2 jump', async () => {
+    const onJumpToShot = vi.fn();
+    const showModalSpy = vi.spyOn(HTMLDialogElement.prototype, 'showModal');
+    const closeSpy = vi.spyOn(HTMLDialogElement.prototype, 'close');
+    const user = userEvent.setup();
+
+    const runWithCompare = makeRunDetail({
+      forensics_comparison: sampleComparisonReport,
+    });
+
+    const { container } = render(
+      <Step4AuditExport
+        run={runWithCompare}
+        exporting={false}
+        exportResult={null}
+        onExport={vi.fn()}
+        onJumpToShot={onJumpToShot}
+      />,
+    );
+
+    const compareBtn = screen.getByRole('button', { name: /Đối chiếu với video mẫu/i });
+    expect(within(compareBtn).getByText(/92%/)).toBeInTheDocument();
+
+    await user.click(compareBtn);
+    expect(showModalSpy).toHaveBeenCalledTimes(1);
+
+    const dialog = container.querySelector('dialog');
+    expect(dialog).not.toBeNull();
+    expect(dialog).toHaveAttribute('closedby', 'any');
+    expect(dialog).not.toHaveAttribute('role');
+    expect(dialog).not.toHaveAttribute('aria-modal');
+
+    const scope = within(dialog!);
+    expect(scope.getByText(/92%/)).toBeInTheDocument();
+    expect(scope.getByText(/Nhịp cắt/i)).toBeInTheDocument();
+    expect(scope.getByText(/Chuyển động máy/i)).toBeInTheDocument();
+    expect(scope.getByText(/Âm thanh/i)).toBeInTheDocument();
+    expect(scope.getByText(/Clip đứng hình/i)).toBeInTheDocument();
+    expect(scope.getByText(/Cảnh có thoại bị câm/i)).toBeInTheDocument();
+
+    await user.click(scope.getByRole('button', { name: /Sửa Cảnh 2/i }));
+    expect(onJumpToShot).toHaveBeenCalledWith(1);
+    expect(closeSpy).toHaveBeenCalled();
+  });
+
+  it('replaces optional rea-video card with built-in Pure Rust forensics-rs card in ConnectionsView', () => {
+    render(
+      <ConnectionsView
+        preflight={{ ...mockPreflight, forensics_engine: { installed: true, mode: 'native-rust' } }}
+        settings={mockSettings}
+        refreshing={false}
+        onRefreshPreflight={vi.fn()}
+        onSettingsUpdated={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('forensics-rs')).toBeInTheDocument();
+    expect(screen.getByText(/Tích hợp sẵn Pure Rust/i)).toBeInTheDocument();
+    expect(screen.getByText(/Không cần cài Python hay rea-video/i)).toBeInTheDocument();
+    expect(screen.queryByText(/^rea-video$/i)).not.toBeInTheDocument();
   });
 });

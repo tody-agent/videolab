@@ -1,4 +1,5 @@
 use crate::models::{normalize_voice_preset, ProductLockSpec, QaFixRule, ShotSpec};
+use videolab_forensics::{CameraMotionKind, ForensicShot};
 
 fn format_index_range(start: usize, count: usize) -> String {
     if count == 0 {
@@ -224,11 +225,24 @@ pub fn compile_nano3_prompt(
     .join("\n")
 }
 
+fn subtle_camera_motion_phrase(forensic_hint: Option<&ForensicShot>) -> &'static str {
+    match forensic_hint.map(|s| s.camera.kind) {
+        Some(CameraMotionKind::PushIn) => "smooth subtle micro push-in under 5% scale change",
+        Some(CameraMotionKind::PullOut) => "smooth subtle micro pull-out under 5% scale change",
+        Some(CameraMotionKind::PanLeft) => "gentle micro pan left under 5% frame shift",
+        Some(CameraMotionKind::PanRight) => "gentle micro pan right under 5% frame shift",
+        Some(CameraMotionKind::TiltUp) => "gentle micro tilt up under 5% frame shift",
+        Some(CameraMotionKind::TiltDown) => "gentle micro tilt down under 5% frame shift",
+        _ => "smooth subtle micro push-in under 5% scale change",
+    }
+}
+
 pub fn compile_motion_prompt(
     shot: &ShotSpec,
     character_mode: &str,
     voice_preset: &str,
     lowered_motion: bool,
+    forensic_hint: Option<&ForensicShot>,
 ) -> String {
     let angle = if shot.camera_angle.trim().is_empty() {
         "close-up UGC framing"
@@ -246,8 +260,9 @@ pub fn compile_motion_prompt(
             "In a single unbroken continuous shot, locked-off static tripod camera, zero panning, zero zooming, zero spinning ({angle}, {role}). Minimal subtle motion limited to gentle ambient daylight shimmer and natural finger steadiness. Keep product geometry, dimensions, cap, and exact front label text completely static and rigid with zero morphing or flicker."
         )
     } else {
+        let motion_phrase = subtle_camera_motion_phrase(forensic_hint);
         format!(
-            "In a single unbroken continuous UGC shot ({angle}, {role}): smooth subtle micro push-in under 5% scale change, soft natural wrist tilt presenting the product cleanly while keeping front label steady and fully readable. Natural 5-finger hand movement, consistent daylight, rigid immutable product shape and colors with zero label warping or flicker."
+            "In a single unbroken continuous UGC shot ({angle}, {role}): {motion_phrase}, soft natural wrist tilt presenting the product cleanly while keeping front label steady and fully readable. Natural 5-finger hand movement, consistent daylight, rigid immutable product shape and colors with zero label warping or flicker."
         )
     };
 
@@ -280,6 +295,37 @@ pub fn compile_motion_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use videolab_forensics::{CameraTrajectory, MotionRegime, SpatialMetrics, TransitionKind};
+
+    fn sample_forensic_shot(kind: CameraMotionKind) -> ForensicShot {
+        ForensicShot {
+            shot_index: 0,
+            start_sec: 0.0,
+            end_sec: 3.0,
+            duration_sec: 3.0,
+            transition_in: TransitionKind::Start,
+            camera: CameraTrajectory {
+                kind,
+                net_zoom_pct: 0.0,
+                pan_x_pct: 0.0,
+                pan_y_pct: 0.0,
+                stability_score: 0.9,
+            },
+            motion_regime: MotionRegime::AnchoredPose,
+            dup_frame_ratio: 0.05,
+            spatial: SpatialMetrics {
+                sharpness: 180.0,
+                noise_sigma: 1.2,
+                flat_ratio: 0.15,
+                palette95: 72,
+                saturation: 0.35,
+                safe_zone_clean_score: 0.92,
+            },
+            has_speech: true,
+            rms_dbfs: Some(-18.0),
+            peak_frame_sec: 1.5,
+        }
+    }
 
     #[test]
     fn test_compile_motion_prompt_embeds_native_vietnamese_audio_and_asmr_mode() {
@@ -288,17 +334,34 @@ mod tests {
         shot.camera_angle = "POV tay cầm".to_string();
         shot.script_vi = "Xem nhanh em serum nhỏ gọn này nha.".to_string();
 
-        let pov_prompt = compile_motion_prompt(&shot, "auto_pov", "vi_female_natural", false);
+        let pov_prompt = compile_motion_prompt(&shot, "auto_pov", "vi_female_natural", false, None);
         assert!(pov_prompt.contains("Audio & Sound Design:"));
         assert!(pov_prompt.contains("off-camera voiceover"));
         assert!(pov_prompt.contains("Xem nhanh em serum nhỏ gọn này nha."));
         assert!(pov_prompt.contains("single unbroken continuous"));
 
-        let male_prompt = compile_motion_prompt(&shot, "saved", "vi-VN-NamMinhNeural", true);
+        let pan_hint = sample_forensic_shot(CameraMotionKind::PanLeft);
+        let pan_prompt =
+            compile_motion_prompt(&shot, "auto_pov", "vi_female_natural", false, Some(&pan_hint));
+        assert!(pan_prompt.contains("gentle micro pan left"));
+
+        let pull_hint = sample_forensic_shot(CameraMotionKind::PullOut);
+        let pull_prompt =
+            compile_motion_prompt(&shot, "auto_pov", "vi_female_natural", false, Some(&pull_hint));
+        assert!(pull_prompt.contains("micro pull-out"));
+
+        let male_prompt = compile_motion_prompt(
+            &shot,
+            "saved",
+            "vi-VN-NamMinhNeural",
+            true,
+            Some(&pan_hint),
+        );
         assert!(male_prompt.contains("Vietnamese male reviewer voice"));
         assert!(male_prompt.contains("locked-off static tripod camera"));
+        assert!(!male_prompt.contains("gentle micro pan left"));
 
-        let asmr_prompt = compile_motion_prompt(&shot, "auto_pov", "asmr_no_voice", false);
+        let asmr_prompt = compile_motion_prompt(&shot, "auto_pov", "asmr_no_voice", false, None);
         assert!(asmr_prompt.contains("No spoken dialogue"));
     }
 }

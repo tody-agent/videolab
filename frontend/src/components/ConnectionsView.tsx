@@ -164,11 +164,10 @@ export function ConnectionsView({
       hint: 'Không cần cài đặt Python hay edge-tts',
     },
     {
-      name: 'rea-video',
-      ok: Boolean(preflight?.rea_video?.installed),
-      detail: preflight?.rea_video?.installed ? 'Đã cài (tách cảnh nâng cao)' : 'Tùy chọn · đang dùng ffmpeg scdet',
-      hint: 'Không bắt buộc',
-      optional: true,
+      name: 'forensics-rs',
+      ok: preflight?.forensics_engine?.installed ?? true,
+      detail: 'Tích hợp sẵn Pure Rust (DSP + chuyển động + đối chiếu)',
+      hint: 'Không cần cài Python hay rea-video',
     },
   ];
 

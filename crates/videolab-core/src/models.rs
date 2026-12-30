@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+pub use videolab_forensics::{RemakeComparisonReport, VideoForensicsReport};
+
 pub fn utc_now_iso() -> String {
     Utc::now().to_rfc3339()
 }
@@ -222,6 +224,8 @@ pub struct TrendFormula {
     pub qa_pass_first_try_count: i64,
     #[serde(default = "utc_now_iso")]
     pub created_at: String,
+    #[serde(default)]
+    pub forensics: Option<VideoForensicsReport>,
 }
 
 fn default_formula_id() -> String {
@@ -449,6 +453,12 @@ pub struct RunRecord {
     #[serde(default)]
     pub product_lock: Option<ProductLockSpec>,
     #[serde(default)]
+    pub source_forensics: Option<VideoForensicsReport>,
+    #[serde(default)]
+    pub output_forensics: Option<VideoForensicsReport>,
+    #[serde(default)]
+    pub forensics_comparison: Option<RemakeComparisonReport>,
+    #[serde(default)]
     pub lessons: Vec<LessonCard>,
     #[serde(default)]
     pub narrative_beats: Vec<NarrativeBeat>,
@@ -502,6 +512,9 @@ impl Default for RunRecord {
             output_srt: None,
             output_ass: None,
             product_lock: None,
+            source_forensics: None,
+            output_forensics: None,
+            forensics_comparison: None,
             lessons: Vec::new(),
             narrative_beats: Vec::new(),
             qa_status: default_pending(),

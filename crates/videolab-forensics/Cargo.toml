@@ -1,0 +1,15 @@
+[package]
+name = "videolab-forensics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust video forensics, audio beat/SFX analysis, and remake comparison engine for VideoLab Studio"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustfft = "6"
+which = "7"
+
+[dev-dependencies]
+tempfile = "3"

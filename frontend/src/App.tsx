@@ -293,12 +293,14 @@ export default function App() {
         ]);
         const detailEvents = new Set([
           'ingested',
+          'source_forensics_ready',
           'lessons_ready',
           'product_lock_ready',
           'script_ready',
           'shot_qa_retry',
           'shot_qa_failed',
           'shot_updated',
+          'output_forensics_ready',
           'error',
           'snapshot',
           ...advanceEvents,

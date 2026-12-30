@@ -1,7 +1,7 @@
 use crate::models::{
     new_id, utc_now_iso, AppSettings, CharacterProfile, LessonCard, NarrativeBeat, ProductLockSpec,
-    QaFixRule, QaStage1Result, QaStage2Result, RunRecord, ShotSpec, TrendFormula,
-    DEFAULT_VOICE_PRESET,
+    QaFixRule, QaStage1Result, QaStage2Result, RemakeComparisonReport, RunRecord, ShotSpec,
+    TrendFormula, VideoForensicsReport, DEFAULT_VOICE_PRESET,
 };
 use crate::pipeline::imaging::generate_starter_avatar;
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -32,6 +32,9 @@ pub struct RunPatch {
     pub output_srt: Option<Option<String>>,
     pub output_ass: Option<Option<String>>,
     pub product_lock: Option<Option<ProductLockSpec>>,
+    pub source_forensics: Option<Option<VideoForensicsReport>>,
+    pub output_forensics: Option<Option<VideoForensicsReport>>,
+    pub forensics_comparison: Option<Option<RemakeComparisonReport>>,
     pub lessons: Option<Vec<LessonCard>>,
     pub narrative_beats: Option<Vec<NarrativeBeat>>,
     pub qa_status: Option<String>,
@@ -119,6 +122,9 @@ impl Database {
                 output_srt TEXT,
                 output_ass TEXT,
                 product_lock_json TEXT,
+                source_forensics_json TEXT,
+                output_forensics_json TEXT,
+                forensics_comparison_json TEXT,
                 lessons_json TEXT NOT NULL DEFAULT '[]',
                 narrative_beats_json TEXT NOT NULL DEFAULT '[]',
                 qa_status TEXT NOT NULL DEFAULT 'pending',
@@ -183,6 +189,7 @@ impl Database {
                 win_score INTEGER NOT NULL DEFAULT 0,
                 usage_count INTEGER NOT NULL DEFAULT 0,
                 qa_pass_first_try_count INTEGER NOT NULL DEFAULT 0,
+                forensics_json TEXT,
                 created_at TEXT NOT NULL
             );
 
@@ -210,6 +217,11 @@ impl Database {
             "#,
         )
         .map_err(|e| format!("Schema init error: {e}"))?;
+
+        ensure_column_exists(&conn, "runs", "source_forensics_json", "TEXT")?;
+        ensure_column_exists(&conn, "runs", "output_forensics_json", "TEXT")?;
+        ensure_column_exists(&conn, "runs", "forensics_comparison_json", "TEXT")?;
+        ensure_column_exists(&conn, "trend_formulas", "forensics_json", "TEXT")?;
         Ok(())
     }
 
@@ -314,6 +326,18 @@ impl Database {
             .product_lock
             .as_ref()
             .and_then(|p| serde_json::to_string(p).ok());
+        let src_forensics_json = record
+            .source_forensics
+            .as_ref()
+            .and_then(|f| serde_json::to_string(f).ok());
+        let out_forensics_json = record
+            .output_forensics
+            .as_ref()
+            .and_then(|f| serde_json::to_string(f).ok());
+        let cmp_forensics_json = record
+            .forensics_comparison
+            .as_ref()
+            .and_then(|c| serde_json::to_string(c).ok());
         let lessons_json = serde_json::to_string(&record.lessons).unwrap_or_else(|_| "[]".into());
         let beats_json = serde_json::to_string(&record.narrative_beats).unwrap_or_else(|_| "[]".into());
         let qa2_json = record
@@ -330,6 +354,7 @@ impl Database {
                 custom_product_note, extra_note, profile_name, flow_project_id,
                 status, step, pause_at_step3, run_mode, video_model,
                 output_mp4, output_srt, output_ass, product_lock_json,
+                source_forensics_json, output_forensics_json, forensics_comparison_json,
                 lessons_json, narrative_beats_json, qa_status, qa2_result_json,
                 progress_message, exported, win_score_awarded, error,
                 created_at, updated_at
@@ -340,9 +365,10 @@ impl Database {
                 ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27, ?28,
-                ?29, ?30, ?31, ?32,
-                ?33, ?34
+                ?25, ?26, ?27,
+                ?28, ?29, ?30, ?31,
+                ?32, ?33, ?34, ?35,
+                ?36, ?37
             )
             "#,
             params![
@@ -370,6 +396,9 @@ impl Database {
                 record.output_srt,
                 record.output_ass,
                 lock_json,
+                src_forensics_json,
+                out_forensics_json,
+                cmp_forensics_json,
                 lessons_json,
                 beats_json,
                 record.qa_status,
@@ -437,6 +466,15 @@ impl Database {
         if let Some(v) = patch.product_lock {
             current.product_lock = v;
         }
+        if let Some(v) = patch.source_forensics {
+            current.source_forensics = v;
+        }
+        if let Some(v) = patch.output_forensics {
+            current.output_forensics = v;
+        }
+        if let Some(v) = patch.forensics_comparison {
+            current.forensics_comparison = v;
+        }
         if let Some(v) = patch.lessons {
             current.lessons = v;
         }
@@ -467,6 +505,18 @@ impl Database {
             .product_lock
             .as_ref()
             .and_then(|p| serde_json::to_string(p).ok());
+        let src_forensics_json = current
+            .source_forensics
+            .as_ref()
+            .and_then(|f| serde_json::to_string(f).ok());
+        let out_forensics_json = current
+            .output_forensics
+            .as_ref()
+            .and_then(|f| serde_json::to_string(f).ok());
+        let cmp_forensics_json = current
+            .forensics_comparison
+            .as_ref()
+            .and_then(|c| serde_json::to_string(c).ok());
         let lessons_json = serde_json::to_string(&current.lessons).unwrap_or_else(|_| "[]".into());
         let beats_json = serde_json::to_string(&current.narrative_beats).unwrap_or_else(|_| "[]".into());
         let qa2_json = current
@@ -489,16 +539,19 @@ impl Database {
                 output_srt = ?10,
                 output_ass = ?11,
                 product_lock_json = ?12,
-                lessons_json = ?13,
-                narrative_beats_json = ?14,
-                qa_status = ?15,
-                qa2_result_json = ?16,
-                progress_message = ?17,
-                exported = ?18,
-                win_score_awarded = ?19,
-                error = ?20,
-                updated_at = ?21
-            WHERE id = ?22
+                source_forensics_json = ?13,
+                output_forensics_json = ?14,
+                forensics_comparison_json = ?15,
+                lessons_json = ?16,
+                narrative_beats_json = ?17,
+                qa_status = ?18,
+                qa2_result_json = ?19,
+                progress_message = ?20,
+                exported = ?21,
+                win_score_awarded = ?22,
+                error = ?23,
+                updated_at = ?24
+            WHERE id = ?25
             "#,
             params![
                 current.source_video_path,
@@ -513,6 +566,9 @@ impl Database {
                 current.output_srt,
                 current.output_ass,
                 lock_json,
+                src_forensics_json,
+                out_forensics_json,
+                cmp_forensics_json,
                 lessons_json,
                 beats_json,
                 current.qa_status,
@@ -821,6 +877,10 @@ impl Database {
         let target_id = if let Some(eid) = existing_id {
             let beat_json = serde_json::to_string(&formula.beat_map).unwrap_or_else(|_| "[]".into());
             let lessons_json = serde_json::to_string(&formula.lessons).unwrap_or_else(|_| "[]".into());
+            let forensics_json = formula
+                .forensics
+                .as_ref()
+                .and_then(|f| serde_json::to_string(f).ok());
             conn.execute(
                 r#"
                 UPDATE trend_formulas SET
@@ -832,8 +892,9 @@ impl Database {
                     lessons_json = ?6,
                     why_it_works = ?7,
                     source_language = ?8,
-                    duration_sec = ?9
-                WHERE id = ?10
+                    duration_sec = ?9,
+                    forensics_json = COALESCE(?10, forensics_json)
+                WHERE id = ?11
                 "#,
                 params![
                     formula.category,
@@ -845,6 +906,7 @@ impl Database {
                     formula.why_it_works,
                     formula.source_language,
                     formula.duration_sec,
+                    forensics_json,
                     eid,
                 ],
             )
@@ -1132,16 +1194,58 @@ impl Database {
     }
 }
 
+fn ensure_column_exists(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    sql_type: &str,
+) -> Result<(), String> {
+    let allowed = matches!(
+        (table, column, sql_type),
+        ("runs", "source_forensics_json", "TEXT")
+            | ("runs", "output_forensics_json", "TEXT")
+            | ("runs", "forensics_comparison_json", "TEXT")
+            | ("trend_formulas", "forensics_json", "TEXT")
+    );
+    if !allowed {
+        return Err(format!(
+            "Disallowed migration column: {table}.{column} ({sql_type})"
+        ));
+    }
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("PRAGMA table_info({table}) failed: {e}"))?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("PRAGMA query failed: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("PRAGMA row read failed: {e}"))?
+        .iter()
+        .any(|name| name == column);
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {sql_type}"),
+            [],
+        )
+        .map_err(|e| format!("ALTER TABLE {table} ADD COLUMN {column} failed: {e}"))?;
+    }
+    Ok(())
+}
+
 fn insert_formula_tx(conn: &Connection, formula: &TrendFormula) -> Result<(), String> {
     let beat_json = serde_json::to_string(&formula.beat_map).unwrap_or_else(|_| "[]".into());
     let lessons_json = serde_json::to_string(&formula.lessons).unwrap_or_else(|_| "[]".into());
+    let forensics_json = formula
+        .forensics
+        .as_ref()
+        .and_then(|f| serde_json::to_string(f).ok());
     conn.execute(
         r#"
         INSERT INTO trend_formulas (
             id, source_url, category, title, hook_pattern, pacing_sec_per_cut,
             beat_map_json, lessons_json, why_it_works, source_language,
-            duration_sec, win_score, usage_count, qa_pass_first_try_count, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            duration_sec, win_score, usage_count, qa_pass_first_try_count, forensics_json, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
         "#,
         params![
             formula.id,
@@ -1158,6 +1262,7 @@ fn insert_formula_tx(conn: &Connection, formula: &TrendFormula) -> Result<(), St
             formula.win_score,
             formula.usage_count,
             formula.qa_pass_first_try_count,
+            forensics_json,
             formula.created_at,
         ],
     )
@@ -1168,6 +1273,9 @@ fn insert_formula_tx(conn: &Connection, formula: &TrendFormula) -> Result<(), St
 fn row_to_run(row: &Row<'_>) -> rusqlite::Result<RunRecord> {
     let photos_str: String = row.get("custom_product_photos_json")?;
     let lock_str: Option<String> = row.get("product_lock_json")?;
+    let src_forensics_str: Option<String> = row.get("source_forensics_json")?;
+    let out_forensics_str: Option<String> = row.get("output_forensics_json")?;
+    let cmp_forensics_str: Option<String> = row.get("forensics_comparison_json")?;
     let lessons_str: String = row.get("lessons_json")?;
     let beats_str: String = row.get("narrative_beats_json")?;
     let qa2_str: Option<String> = row.get("qa2_result_json")?;
@@ -1199,6 +1307,9 @@ fn row_to_run(row: &Row<'_>) -> rusqlite::Result<RunRecord> {
         output_srt: row.get("output_srt")?,
         output_ass: row.get("output_ass")?,
         product_lock: lock_str.and_then(|s| serde_json::from_str(&s).ok()),
+        source_forensics: src_forensics_str.and_then(|s| serde_json::from_str(&s).ok()),
+        output_forensics: out_forensics_str.and_then(|s| serde_json::from_str(&s).ok()),
+        forensics_comparison: cmp_forensics_str.and_then(|s| serde_json::from_str(&s).ok()),
         lessons: serde_json::from_str(&lessons_str).unwrap_or_default(),
         narrative_beats: serde_json::from_str(&beats_str).unwrap_or_default(),
         qa_status: row.get("qa_status")?,
@@ -1257,6 +1368,7 @@ fn row_to_character(row: &Row<'_>) -> rusqlite::Result<CharacterProfile> {
 fn row_to_formula(row: &Row<'_>) -> rusqlite::Result<TrendFormula> {
     let beat_str: String = row.get("beat_map_json")?;
     let lessons_str: String = row.get("lessons_json")?;
+    let forensics_str: Option<String> = row.get("forensics_json")?;
     Ok(TrendFormula {
         id: row.get("id")?,
         source_url: row.get("source_url")?,
@@ -1273,6 +1385,7 @@ fn row_to_formula(row: &Row<'_>) -> rusqlite::Result<TrendFormula> {
         usage_count: row.get("usage_count")?,
         qa_pass_first_try_count: row.get("qa_pass_first_try_count")?,
         created_at: row.get("created_at")?,
+        forensics: forensics_str.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -1367,6 +1480,7 @@ fn starter_formulas() -> Vec<TrendFormula> {
             usage_count: 3,
             qa_pass_first_try_count: 2,
             created_at: now.clone(),
+            forensics: None,
         },
         TrendFormula {
             id: "frm_seed_home".to_string(),
@@ -1442,6 +1556,7 @@ fn starter_formulas() -> Vec<TrendFormula> {
             usage_count: 2,
             qa_pass_first_try_count: 2,
             created_at: now.clone(),
+            forensics: None,
         },
         TrendFormula {
             id: "frm_seed_fashion".to_string(),
@@ -1517,6 +1632,7 @@ fn starter_formulas() -> Vec<TrendFormula> {
             usage_count: 1,
             qa_pass_first_try_count: 1,
             created_at: now,
+            forensics: None,
         },
     ]
 }
@@ -1569,5 +1685,218 @@ mod tests {
         let r2 = db.add_or_bump_qa_rule(&rule).unwrap();
         assert_eq!(r1.id, r2.id);
         assert_eq!(r2.hit_count, 2);
+    }
+
+    fn sample_forensics_report(duration_sec: f64) -> crate::models::VideoForensicsReport {
+        use std::collections::HashMap;
+        use videolab_forensics::{
+            CameraMotionKind, CameraTrajectory, ForensicShot, MotionRegime, ProductionGuess,
+            ProductionKind, SpatialMetrics, TransitionKind,
+        };
+
+        let mut transition_counts = HashMap::new();
+        transition_counts.insert("start".to_string(), 1usize);
+        crate::models::VideoForensicsReport {
+            schema_version: 1,
+            duration_sec,
+            width: 1080,
+            height: 1920,
+            fps: 30.0,
+            has_audio: false,
+            truncated: false,
+            shots: vec![ForensicShot {
+                shot_index: 0,
+                start_sec: 0.0,
+                end_sec: duration_sec,
+                duration_sec,
+                transition_in: TransitionKind::Start,
+                camera: CameraTrajectory {
+                    kind: CameraMotionKind::Static,
+                    net_zoom_pct: 0.0,
+                    pan_x_pct: 0.0,
+                    pan_y_pct: 0.0,
+                    stability_score: 0.95,
+                },
+                motion_regime: MotionRegime::AnchoredPose,
+                dup_frame_ratio: 0.05,
+                spatial: SpatialMetrics {
+                    sharpness: 120.0,
+                    noise_sigma: 1.5,
+                    flat_ratio: 0.2,
+                    palette95: 32,
+                    saturation: 0.45,
+                    safe_zone_clean_score: 0.9,
+                },
+                has_speech: false,
+                rms_dbfs: None,
+                peak_frame_sec: duration_sec * 0.5,
+            }],
+            avg_shot_sec: duration_sec,
+            transition_counts,
+            production_guess: ProductionGuess {
+                kind: ProductionKind::LiveAction,
+                confidence: 0.85,
+                evidence_vi: vec!["Chuyển động tự nhiên".to_string()],
+            },
+            audio: None,
+            candidate_frames: Vec::new(),
+            analysis_ms: 42,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn sample_comparison_report() -> crate::models::RemakeComparisonReport {
+        use videolab_forensics::ComparedAgainst;
+        crate::models::RemakeComparisonReport {
+            compared_against: ComparedAgainst::SourceVideo,
+            overall_match_score: 91,
+            pacing_score: 90,
+            camera_motion_score: 92,
+            audio_score: None,
+            source_avg_shot_sec: 4.0,
+            output_avg_shot_sec: 4.2,
+            source_bpm: None,
+            output_bpm: None,
+            source_speech_ratio: None,
+            output_speech_ratio: None,
+            shot_rows: Vec::new(),
+            anomalies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_legacy_sqlite_schema_migrates_forensics_columns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("legacy.db");
+
+        // Exact pre-forensics v0.2.0 DDL for runs and trend_formulas (no *_forensics*_json columns).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE runs (
+                    id TEXT PRIMARY KEY,
+                    source_url TEXT NOT NULL DEFAULT '',
+                    source_video_path TEXT,
+                    source_duration_sec REAL NOT NULL DEFAULT 0.0,
+                    source_language TEXT NOT NULL DEFAULT '',
+                    contact_sheet_path TEXT,
+                    pinned_formula_id TEXT,
+                    learned_formula_id TEXT,
+                    character_mode TEXT NOT NULL DEFAULT 'auto_pov',
+                    character_id TEXT,
+                    custom_product_photos_json TEXT NOT NULL DEFAULT '[]',
+                    custom_product_note TEXT NOT NULL DEFAULT '',
+                    extra_note TEXT NOT NULL DEFAULT '',
+                    profile_name TEXT NOT NULL DEFAULT 'default',
+                    flow_project_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    step INTEGER NOT NULL DEFAULT 1,
+                    pause_at_step3 INTEGER NOT NULL DEFAULT 0,
+                    run_mode TEXT NOT NULL DEFAULT 'auto',
+                    video_model TEXT NOT NULL DEFAULT 'omni-1.2',
+                    output_mp4 TEXT,
+                    output_srt TEXT,
+                    output_ass TEXT,
+                    product_lock_json TEXT,
+                    lessons_json TEXT NOT NULL DEFAULT '[]',
+                    narrative_beats_json TEXT NOT NULL DEFAULT '[]',
+                    qa_status TEXT NOT NULL DEFAULT 'pending',
+                    qa2_result_json TEXT,
+                    progress_message TEXT NOT NULL DEFAULT '',
+                    exported INTEGER NOT NULL DEFAULT 0,
+                    win_score_awarded INTEGER NOT NULL DEFAULT 0,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE trend_formulas (
+                    id TEXT PRIMARY KEY,
+                    source_url TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT 'Khác',
+                    title TEXT NOT NULL DEFAULT '',
+                    hook_pattern TEXT NOT NULL DEFAULT '',
+                    pacing_sec_per_cut REAL NOT NULL DEFAULT 4.0,
+                    beat_map_json TEXT NOT NULL DEFAULT '[]',
+                    lessons_json TEXT NOT NULL DEFAULT '[]',
+                    why_it_works TEXT NOT NULL DEFAULT '',
+                    source_language TEXT NOT NULL DEFAULT 'vi',
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    win_score INTEGER NOT NULL DEFAULT 0,
+                    usage_count INTEGER NOT NULL DEFAULT 0,
+                    qa_pass_first_try_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                INSERT INTO runs (id, source_url, created_at, updated_at)
+                VALUES ('run_legacy', 'https://www.tiktok.com/@a/video/1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+
+                INSERT INTO trend_formulas (id, source_url, title, created_at)
+                VALUES ('frm_legacy', 'https://www.tiktok.com/@a/video/1', 'Legacy formula', '2026-01-01T00:00:00Z');
+                "#,
+            )
+            .unwrap();
+        }
+
+        let src_report = sample_forensics_report(4.0);
+        let out_report = sample_forensics_report(4.2);
+        let cmp_report = sample_comparison_report();
+
+        {
+            let db = Database::open(&db_path, None, false).unwrap();
+            let run = db.get_run("run_legacy").unwrap().unwrap();
+            assert!(run.source_forensics.is_none());
+            assert!(run.output_forensics.is_none());
+            assert!(run.forensics_comparison.is_none());
+
+            let mut formula = db.get_trend_formula("frm_legacy").unwrap().unwrap();
+            assert!(formula.forensics.is_none());
+
+            db.update_run(
+                "run_legacy",
+                RunPatch {
+                    source_forensics: Some(Some(src_report.clone())),
+                    output_forensics: Some(Some(out_report.clone())),
+                    forensics_comparison: Some(Some(cmp_report.clone())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            // Partial patch with None must preserve existing forensics columns.
+            db.update_run(
+                "run_legacy",
+                RunPatch {
+                    progress_message: Some("updated".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            formula.forensics = Some(src_report.clone());
+            let saved = db.upsert_trend_formula(&formula).unwrap();
+            assert_eq!(saved.forensics.as_ref(), Some(&src_report));
+        }
+
+        // Re-open to verify migration is idempotent and values round-trip cleanly.
+        let db = Database::open(&db_path, None, false).unwrap();
+        let run = db.get_run("run_legacy").unwrap().unwrap();
+        assert_eq!(run.source_forensics.as_ref(), Some(&src_report));
+        assert_eq!(run.output_forensics.as_ref(), Some(&out_report));
+        assert_eq!(run.forensics_comparison.as_ref(), Some(&cmp_report));
+
+        let mut formula_without_forensics = db.get_trend_formula("frm_legacy").unwrap().unwrap();
+        assert_eq!(formula_without_forensics.forensics.as_ref(), Some(&src_report));
+
+        formula_without_forensics.title = "Updated title".to_string();
+        formula_without_forensics.forensics = None;
+        let preserved = db.upsert_trend_formula(&formula_without_forensics).unwrap();
+        assert_eq!(preserved.title, "Updated title");
+        assert_eq!(
+            preserved.forensics.as_ref(),
+            Some(&src_report),
+            "upsert_trend_formula with forensics: None must preserve existing forensics_json"
+        );
     }
 }

@@ -61,6 +61,174 @@ export interface LessonCard {
   takeaway_vi: string;
 }
 
+export type TransitionKind =
+  | 'start'
+  | 'hard_cut'
+  | 'jump_cut'
+  | 'fade_black'
+  | 'fade_white'
+  | 'flash'
+  | 'dissolve'
+  | 'wipe_slide';
+
+export type CameraMotionKind =
+  | 'static'
+  | 'push_in'
+  | 'pull_out'
+  | 'pan_left'
+  | 'pan_right'
+  | 'tilt_up'
+  | 'tilt_down'
+  | 'handheld'
+  | 'ken_burns_still'
+  | 'unknown';
+
+export interface CameraTrajectory {
+  kind: CameraMotionKind;
+  net_zoom_pct: number;
+  pan_x_pct: number;
+  pan_y_pct: number;
+  stability_score: number;
+}
+
+export type MotionRegime = 'static_hold' | 'anchored_pose' | 'articulated_action';
+
+export interface SpatialMetrics {
+  sharpness: number;
+  noise_sigma: number;
+  flat_ratio: number;
+  palette95: number;
+  saturation: number;
+  safe_zone_clean_score: number;
+}
+
+export type ProductionKind =
+  | 'live_action'
+  | 'ai_generated'
+  | 'code_graphic'
+  | 'still_motion'
+  | 'mixed';
+
+export interface ProductionGuess {
+  kind: ProductionKind;
+  confidence: number;
+  evidence_vi: string[];
+}
+
+export interface CandidateFrame {
+  timestamp_sec: number;
+  shot_index: number;
+  sharpness: number;
+  safe_zone_score: number;
+  motion_blur_penalty: number;
+}
+
+export interface VoiceSegment {
+  start_sec: number;
+  end_sec: number;
+}
+
+export type SfxKind = 'whoosh' | 'impact' | 'pop' | 'ding' | 'click' | 'hit';
+
+export interface SfxHit {
+  t_sec: number;
+  kind: SfxKind;
+  strength: number;
+  near_cut: boolean;
+}
+
+export interface AudioForensics {
+  duration_sec: number;
+  rms_dbfs: number;
+  peak_dbfs: number;
+  silent_ratio: number;
+  speech_ratio: number;
+  voice_segments: VoiceSegment[];
+  music_present: boolean;
+  bpm: number | null;
+  beat_times_sec: number[];
+  beat_sync_ratio: number | null;
+  sfx_hits: SfxHit[];
+}
+
+export interface ForensicShot {
+  shot_index: number;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  transition_in: TransitionKind;
+  camera: CameraTrajectory;
+  motion_regime: MotionRegime;
+  dup_frame_ratio: number;
+  spatial: SpatialMetrics;
+  has_speech: boolean;
+  rms_dbfs: number | null;
+  peak_frame_sec: number;
+}
+
+export interface VideoForensicsReport {
+  schema_version: number;
+  duration_sec: number;
+  width: number;
+  height: number;
+  fps: number;
+  has_audio: boolean;
+  truncated: boolean;
+  shots: ForensicShot[];
+  avg_shot_sec: number;
+  transition_counts: Record<string, number>;
+  production_guess: ProductionGuess;
+  audio: AudioForensics | null;
+  candidate_frames: CandidateFrame[];
+  analysis_ms: number;
+  warnings: string[];
+}
+
+export type ComparedAgainst = 'source_video' | 'pinned_formula' | 'planned_shots';
+export type ShotMatchStatus = 'match' | 'warn' | 'drift';
+export type AnomalyCode =
+  | 'frozen_clip'
+  | 'silent_speech_clip'
+  | 'pacing_drift'
+  | 'camera_mismatch'
+  | 'no_audio';
+export type AnomalySeverity = 'info' | 'warn';
+
+export interface ShotComparisonRow {
+  shot_index: number;
+  source_camera: CameraMotionKind | null;
+  output_camera: CameraMotionKind;
+  source_duration_sec: number | null;
+  output_duration_sec: number;
+  dup_frame_ratio: number;
+  rms_dbfs: number | null;
+  status: ShotMatchStatus;
+  note_vi: string;
+}
+
+export interface ForensicAnomaly {
+  code: AnomalyCode;
+  shot_index: number | null;
+  severity: AnomalySeverity;
+  message_vi: string;
+}
+
+export interface RemakeComparisonReport {
+  compared_against: ComparedAgainst;
+  overall_match_score: number;
+  pacing_score: number;
+  camera_motion_score: number;
+  audio_score: number | null;
+  source_avg_shot_sec: number;
+  output_avg_shot_sec: number;
+  source_bpm: number | null;
+  output_bpm: number | null;
+  source_speech_ratio: number | null;
+  output_speech_ratio: number | null;
+  shot_rows: ShotComparisonRow[];
+  anomalies: ForensicAnomaly[];
+}
+
 export interface TrendFormula {
   id: string;
   source_url: string;
@@ -76,6 +244,7 @@ export interface TrendFormula {
   win_score: number;
   usage_count: number;
   qa_pass_first_try_count: number;
+  forensics?: VideoForensicsReport | null;
   created_at: string;
 }
 
@@ -237,6 +406,9 @@ export interface RunDetail {
   pinned_formula: TrendFormula | null;
   learned_formula: TrendFormula | null;
   formula: TrendFormula | null;
+  source_forensics?: VideoForensicsReport | null;
+  output_forensics?: VideoForensicsReport | null;
+  forensics_comparison?: RemakeComparisonReport | null;
   events: RunEvent[];
 }
 
@@ -285,6 +457,7 @@ export interface PreflightResult {
     provider?: string;
   };
   edge_tts?: { installed: boolean };
+  forensics_engine?: { installed: boolean; mode?: string };
   rea_video: ToolCheck;
   installed_tools?: string[];
   settings: AppSettings;
