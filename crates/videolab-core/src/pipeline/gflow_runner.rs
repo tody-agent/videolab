@@ -741,7 +741,6 @@ impl GflowRunner {
         let ffmpeg_path = which::which("ffmpeg").ok();
         let ffprobe_path = which::which("ffprobe").ok();
         let ytdlp_path = which::which("yt-dlp").ok();
-        let rea_path = which::which("rea-video").ok();
 
         let cached = self
             .preflight_cache
@@ -819,9 +818,13 @@ impl GflowRunner {
                 "enabled": true,
                 "provider": "omni-1.2 / veo-lite built-in audio",
             },
+            "forensics_engine": {
+                "installed": true,
+                "mode": "native-rust",
+            },
             "rea_video": {
-                "installed": rea_path.is_some(),
-                "path": rea_path.map(|p| p.to_string_lossy().to_string()),
+                "installed": true,
+                "path": "builtin://videolab-forensics",
             }
         })
     }
@@ -923,5 +926,16 @@ mod tests {
         assert_eq!(probe.height, 1920);
         assert!(probe.has_audio, "Generated video clip MUST have built-in audio");
         assert_eq!(probe.audio_channels, 2);
+    }
+
+    #[tokio::test]
+    async fn test_preflight_exposes_native_forensics_engine_and_rea_video_compat() {
+        let runner = GflowRunner::new(true);
+        let preflight = runner.preflight_check("default", false).await;
+
+        assert_eq!(preflight["forensics_engine"]["installed"], true);
+        assert_eq!(preflight["forensics_engine"]["mode"], "native-rust");
+        assert!(preflight["rea_video"]["installed"].is_boolean());
+        assert!(preflight["rea_video"].get("path").is_some());
     }
 }

@@ -4337,6 +4337,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha1",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tower",
@@ -4344,6 +4345,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "videolab-forensics",
  "which",
  "zip",
 ]
@@ -4352,11 +4354,9 @@ dependencies = [
 name = "videolab-forensics"
 version = "0.2.0"
 dependencies = [
- "hex",
  "rustfft",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "which",
 ]

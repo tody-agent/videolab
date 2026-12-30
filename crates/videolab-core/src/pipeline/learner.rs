@@ -407,6 +407,7 @@ pub async fn analyze_reference_video(
             usage_count: 0,
             qa_pass_first_try_count: 0,
             created_at: utc_now_iso(),
+            forensics: None,
         };
         return db.upsert_trend_formula(&formula);
     }
@@ -492,6 +493,7 @@ pub async fn analyze_reference_video(
         usage_count: 0,
         qa_pass_first_try_count: 0,
         created_at: utc_now_iso(),
+        forensics: None,
     };
     db.upsert_trend_formula(&formula)
 }
