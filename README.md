@@ -2,6 +2,16 @@
 
 **VideoLab Studio** là ứng dụng **Native Desktop mã nguồn mở 100% (Tauri v2 + Rust)** giúp sản xuất video **TikTok Affiliate dọc `9:16` (`1080×1920`) có sẵn âm thanh gốc** từ **1 đường dẫn video TikTok mẫu** — khởi động tức thì trong **`< 0.3 giây`**, không cần mở Google Chrome, không cần Python/`.venv`, không cần `rea-video` ngoài, và không cần `edge-tts`.
 
+## Giao diện ứng dụng
+
+| Bước 1 — Nhập 1 link TikTok mẫu | Kho Xu Hướng & Quy tắc QA tự học |
+|---|---|
+| ![Bước 1 — Nhập link & cấu hình](docs/screenshots/step1-input.png) | ![Kho Xu Hướng & Quy tắc QA](docs/screenshots/trend-library.png) |
+
+| Mổ xẻ chi tiết video mẫu (`forensics-rs` — Bước 2) | Đối chiếu bản Remake & Cảnh báo kỹ thuật (Bước 4) |
+|---|---|
+| ![Mổ xẻ chi tiết video mẫu](docs/screenshots/step2-forensics-dialog.png) | ![Đối chiếu với video mẫu](docs/screenshots/step4-remake-compare.png) |
+
 ## Điểm nổi bật
 
 - **100% Native Desktop (Tauri v2 + Pure Rust Engine):**
@@ -110,6 +120,7 @@ videolab/
 │   ├── start.bat               # Mở thẳng videolab-studio.exe trên Windows
 │   └── build-macos-universal-linux.sh # Cross-compile & ad-hoc sign macOS Universal trên Linux
 └── docs/
+    ├── screenshots/            # Ảnh chụp giao diện thực tế (Bước 1, Forensics, Đối chiếu, Kho Xu Hướng)
     ├── superpowers/
     │   ├── specs/              # Tài liệu thiết kế kỹ thuật VideoLab Studio & forensics-rs
     │   └── plans/              # Kế hoạch triển khai TDD chi tiết
