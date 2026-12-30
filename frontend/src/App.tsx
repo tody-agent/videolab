@@ -109,6 +109,7 @@ export default function App() {
   const selectedRunIdRef = useRef<string | null>(null);
   const fetchSeqRef = useRef(0);
   const switchSeqRef = useRef(0);
+  const connectionsProbedRef = useRef(false);
 
   // Sync theme preference changes
   useEffect(() => {
@@ -191,6 +192,13 @@ export default function App() {
       setRefreshingPreflight(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (activeView === 'connections' && !connectionsProbedRef.current) {
+      connectionsProbedRef.current = true;
+      void refreshPreflight();
+    }
+  }, [activeView, refreshPreflight]);
 
   // Two-phase bootstrap load: critical Step-1 inputs first, secondary lists after first paint
   useEffect(() => {
@@ -564,6 +572,8 @@ export default function App() {
               pinnedFormula={pinnedFormula}
               onClearPinnedFormula={() => setPinnedFormula(null)}
               defaultRunMode={settings?.default_run_mode ?? 'auto'}
+              preflight={preflight}
+              onOpenConnections={() => setActiveView('connections')}
               submitting={submittingRun}
               error={runError}
               onSubmit={handleCreateRun}
@@ -617,6 +627,10 @@ export default function App() {
               settings={settings}
               refreshing={refreshingPreflight}
               onRefreshPreflight={refreshPreflight}
+              onPreflightUpdated={(nextPf) => {
+                setPreflight(nextPf);
+                if (nextPf.settings) setSettings(nextPf.settings);
+              }}
               onSettingsUpdated={(next) => {
                 setSettings(next);
                 setPreflight((prev) => (prev ? { ...prev, settings: next } : prev));

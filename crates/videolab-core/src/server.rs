@@ -10,7 +10,7 @@ use crate::pipeline::{
     assembler,
     gflow_runner::GflowRunner,
     imaging::verify_image_bytes,
-    ingestor::{probe_video, validate_tiktok_url},
+    ingestor::{probe_video_detailed, validate_tiktok_url, ProbeError},
     orchestrator::{is_terminal_status, PipelineOrchestrator},
     product_lock::MAX_CUSTOM_PRODUCT_PHOTOS,
 };
@@ -467,14 +467,26 @@ async fn save_uploaded_bytes(
             return Err(ApiError::bad_request("File ảnh không hợp lệ hoặc bị hỏng."));
         }
     } else if media_kind == "video" {
-        if probe_video(dest.to_path_buf()).await.is_err() {
+        if let Err(err) = probe_video_detailed(dest.to_path_buf()).await {
             let _ = fs::remove_file(dest);
-            return Err(ApiError::bad_request(
-                "File video không hợp lệ hoặc không có luồng hình.",
-            ));
+            return Err(map_video_probe_error(err));
         }
     }
     Ok(dest.to_path_buf())
+}
+
+pub(crate) fn map_video_probe_error(err: ProbeError) -> ApiError {
+    match err {
+        ProbeError::InvalidMedia(_) => {
+            ApiError::bad_request("File video không hợp lệ hoặc không có luồng hình.")
+        }
+        ProbeError::ToolUnavailable(detail) => ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            detail: format!(
+                "Chưa tìm thấy công cụ xử lý video (ffmpeg / ffprobe) trên máy ({detail}). Vui lòng mở mục 'Kết nối & Tín dụng' để kiểm tra hoặc cài đặt bản VideoLab Studio mới nhất."
+            ),
+        },
+    }
 }
 
 pub fn build_app_state(config: AppConfig) -> Result<AppState, String> {
@@ -483,7 +495,7 @@ pub fn build_app_state(config: AppConfig) -> Result<AppState, String> {
     let _ = db.recover_stale_runs();
     let settings = db.get_settings().unwrap_or_default();
     let agy = AgyClient::new(Some(config.cache_dir.join("agy")), settings.agy_model);
-    let gflow = GflowRunner::new(false);
+    let gflow = GflowRunner::new(false).with_bin_dir(config.bin_dir.clone());
     let orchestrator = PipelineOrchestrator::new(config.clone(), db.clone(), agy, gflow);
     Ok(AppState {
         config,
@@ -501,6 +513,8 @@ pub fn create_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/api/health", get(handle_health))
         .route("/api/preflight", get(handle_preflight))
+        .route("/api/preflight/install-tools", post(handle_install_tools))
+        .route("/api/preflight/gflow-login", post(handle_gflow_login))
         .route("/api/settings", get(handle_get_settings).put(handle_put_settings))
         .route("/api/characters", get(handle_list_characters).post(handle_create_character))
         .route("/api/characters/:character_id/media/:kind", get(handle_character_media))
@@ -559,6 +573,9 @@ async fn handle_preflight(
         .unwrap_or(&settings.default_profile)
         .to_string();
     let force_refresh = q.refresh.unwrap_or(false);
+    if force_refresh {
+        let _ = crate::config::refresh_runtime_path();
+    }
     let mut result = state
         .orchestrator
         .gflow
@@ -571,6 +588,74 @@ async fn handle_preflight(
         );
     }
     Ok(Json(result))
+}
+
+async fn handle_install_tools(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let installed =
+        crate::pipeline::tool_installer::install_missing_media_tools(&state.config.bin_dir)
+            .await
+            .map_err(ApiError::internal)?;
+    let _ = crate::config::refresh_runtime_path();
+    let settings = state.db.get_settings().map_err(ApiError::internal)?;
+    let mut result = state
+        .orchestrator
+        .gflow
+        .preflight_check(&settings.default_profile, true)
+        .await;
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert(
+            "settings".into(),
+            serde_json::to_value(&settings).unwrap_or(serde_json::Value::Null),
+        );
+        obj.insert(
+            "installed_tools".into(),
+            serde_json::to_value(&installed).unwrap_or_else(|_| serde_json::json!([])),
+        );
+    }
+    Ok(Json(result))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GflowLoginBody {
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+async fn handle_gflow_login(
+    State(state): State<AppState>,
+    req: Request<Body>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let settings = state.db.get_settings().map_err(ApiError::internal)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let parsed: GflowLoginBody = if bytes.is_empty() {
+        GflowLoginBody::default()
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    };
+    let target_profile = parsed
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&settings.default_profile)
+        .to_string();
+
+    crate::pipeline::tool_installer::launch_gflow_browser_login(
+        &target_profile,
+        Some(&state.config.bin_dir),
+    )
+    .map_err(ApiError::bad_request)?;
+    state.orchestrator.gflow.clear_preflight_cache();
+
+    Ok(Json(serde_json::json!({
+        "launched": true,
+        "profile": target_profile,
+        "message": "Đã mở Google Chrome để đăng nhập Google Flow. Sau khi đăng nhập xong, hãy bấm Kiểm tra lại."
+    })))
 }
 
 async fn handle_get_settings(
@@ -628,6 +713,7 @@ async fn handle_put_settings(
         .update_settings(&updated)
         .map_err(ApiError::internal)?;
     state.orchestrator.agy.set_model(&saved.agy_model);
+    state.orchestrator.gflow.clear_preflight_cache();
     Ok(Json(saved))
 }
 
@@ -1807,5 +1893,112 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(zip_resp.status(), StatusCode::OK);
+    }
+
+    fn build_multipart_body(boundary: &str, run_mode: &str, filename: &str, file_bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"run_mode\"\r\n\r\n{run_mode}\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"uploaded_video\"; filename=\"{filename}\"\r\nContent-Type: video/mp4\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(file_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        body
+    }
+
+    #[tokio::test]
+    async fn test_multipart_mp4_upload_succeeds_and_corrupt_upload_returns_400() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = load_config(Some(tmp.path()));
+        let state = build_app_state(cfg).unwrap();
+        let app = create_router(state);
+
+        let seed_mp4 = tmp.path().join("seed.mp4");
+        crate::pipeline::ingestor::generate_demo_source_video_sync(&seed_mp4, 3.0).unwrap();
+        let mp4_bytes = fs::read(&seed_mp4).unwrap();
+
+        let boundary = "----VideoLabTestBoundary";
+        let valid_body = build_multipart_body(
+            boundary,
+            "demo",
+            "osBZAVQbTZidlrrLkEDXFHihE6qvyao6AaBYM.mp4",
+            &mp4_bytes,
+        );
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runs")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(valid_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::CREATED);
+
+        let bad_body = build_multipart_body(
+            boundary,
+            "demo",
+            "osBZAVQbTZidlrrLkEDXFHihE6qvyao6AaBYM.mp4",
+            b"not a valid video file",
+        );
+        let bad_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runs")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(bad_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_bytes = bad_resp.into_body().collect().await.unwrap().to_bytes();
+        let bad_json: serde_json::Value = serde_json::from_slice(&bad_bytes).unwrap();
+        assert_eq!(
+            bad_json["detail"],
+            "File video không hợp lệ hoặc không có luồng hình."
+        );
+    }
+
+    #[test]
+    fn test_save_uploaded_bytes_maps_tool_unavailable_to_clear_ffmpeg_message() {
+        use crate::pipeline::ingestor::ProbeError;
+
+        let tool_err = map_video_probe_error(ProbeError::ToolUnavailable(
+            "ffprobe/ffmpeg missing".to_string(),
+        ));
+        assert_eq!(tool_err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_ne!(
+            tool_err.detail,
+            "File video không hợp lệ hoặc không có luồng hình."
+        );
+        assert!(tool_err.detail.contains("ffmpeg"));
+        assert!(tool_err.detail.contains("ffprobe"));
+        assert!(tool_err.detail.contains("Kết nối & Tín dụng"));
+
+        let media_err = map_video_probe_error(ProbeError::InvalidMedia("no video track".into()));
+        assert_eq!(media_err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            media_err.detail,
+            "File video không hợp lệ hoặc không có luồng hình."
+        );
     }
 }

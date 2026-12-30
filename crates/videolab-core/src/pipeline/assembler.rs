@@ -42,7 +42,7 @@ pub struct AssembleResult {
 fn detect_best_h264_encoder_args() -> &'static [&'static str] {
     static ENCODER: OnceLock<&'static [&'static str]> = OnceLock::new();
     ENCODER.get_or_init(|| {
-        let Ok(ffmpeg) = which::which("ffmpeg") else {
+        let Some(ffmpeg) = crate::config::find_tool_binary("ffmpeg", None) else {
             return &["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"];
         };
 
@@ -227,70 +227,23 @@ pub fn escape_subtitles_filter_path(path: &Path) -> String {
         .replace(' ', "\\ ")
 }
 
+const SOFTWARE_H264_ARGS: &[&str] = &["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"];
+
 #[allow(clippy::too_many_arguments)]
-pub fn assemble_final_video_sync(
+fn run_assemble_ffmpeg_cmd(
+    ffmpeg: &Path,
     clips: &[PathBuf],
-    scripts: &[String],
+    probes: &[VideoProbeInfo],
+    clip_durations: &[f64],
+    total_dur: f64,
     out_mp4: &Path,
-    out_srt: &Path,
     out_ass: &Path,
     bgm_path: Option<&Path>,
     bgm_volume: f64,
-    burn_subtitles: bool,
-) -> Result<AssembleResult, String> {
-    if clips.is_empty() {
-        return Err("At least one clip is required to assemble the final video".to_string());
-    }
-    if clips.len() != scripts.len() {
-        return Err("clips and scripts must have identical lengths".to_string());
-    }
-    for p in clips {
-        if !p.is_file() {
-            return Err(format!("Clip file not found: {}", p.display()));
-        }
-    }
-    if let Some(bgm) = bgm_path {
-        if !bgm.is_file() {
-            return Err(format!("BGM file not found: {}", bgm.display()));
-        }
-    }
-
-    let ffmpeg = which::which("ffmpeg")
-        .map_err(|_| "ffmpeg is not installed or not on PATH".to_string())?;
-
-    for target in [out_mp4, out_srt, out_ass] {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-
-    // Probe all clips upfront to build exact timeline & detect whether any clip lacks native audio
-    let mut probes: Vec<VideoProbeInfo> = Vec::with_capacity(clips.len());
-    let mut clip_durations: Vec<f64> = Vec::with_capacity(clips.len());
-    let mut segment_timings: Vec<(f64, f64, String)> = Vec::with_capacity(clips.len());
-    let mut cursor = 0.0f64;
-
-    for (clip, script) in clips.iter().zip(scripts.iter()) {
-        let info = probe_video_sync(clip)?;
-        let dur = (info.duration_sec.max(0.5) * 1000.0).round() / 1000.0;
-        let start = (cursor * 1000.0).round() / 1000.0;
-        let end = ((cursor + dur) * 1000.0).round() / 1000.0;
-        cursor = end;
-        clip_durations.push(dur);
-        segment_timings.push((start, end, script.clone()));
-        probes.push(info);
-    }
-
-    let srt_text = format_srt(&segment_timings);
-    let ass_text = format_ass(&segment_timings);
-    fs::write(out_srt, &srt_text).map_err(|e| e.to_string())?;
-    fs::write(out_ass, &ass_text).map_err(|e| e.to_string())?;
-
+    do_burn_subs: bool,
+    encoder_args: &[&str],
+) -> Result<(), String> {
     let any_missing_audio = probes.iter().any(|p| !p.has_audio);
-    let has_non_empty_captions = segment_timings.iter().any(|(_, _, t)| !t.trim().is_empty());
-    let do_burn_subs = burn_subtitles && has_non_empty_captions;
-
-    // Single-pass FFmpeg command
     let mut cmd = std::process::Command::new(ffmpeg);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
     for clip in clips {
@@ -314,8 +267,7 @@ pub fn assemble_final_video_sync(
 
     let bgm_input_idx = if let Some(bgm) = bgm_path {
         cmd.args(["-stream_loop", "-1", "-i"]).arg(bgm);
-        let idx = next_input_idx;
-        Some(idx)
+        Some(next_input_idx)
     } else {
         None
     };
@@ -367,7 +319,7 @@ pub fn assemble_final_video_sync(
         fc_parts.push(format!(
             "[{bgm_idx}:a]aresample={TARGET_SAMPLE_RATE},\
              aformat=sample_fmts=fltp:channel_layouts=stereo,\
-             volume={vol:.3},atrim=duration={cursor:.3},asetpts=PTS-STARTPTS[bgm_a]"
+             volume={vol:.3},atrim=duration={total_dur:.3},asetpts=PTS-STARTPTS[bgm_a]"
         ));
         fc_parts.push(
             "[acat][bgm_a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
@@ -386,7 +338,7 @@ pub fn assemble_final_video_sync(
         "-map",
         audio_map,
     ]);
-    cmd.args(detect_best_h264_encoder_args());
+    cmd.args(encoder_args);
     cmd.args([
         "-pix_fmt",
         "yuv420p",
@@ -409,7 +361,6 @@ pub fn assemble_final_video_sync(
         .output()
         .map_err(|e| format!("ffmpeg assemble failed to start: {e}"))?;
     if !output.status.success() {
-        // Fallback to pure software libx264 without subtitles filter if libass wasn't compiled in custom ffmpeg
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
             "ffmpeg assemble final video failed (exit {:?}): {}",
@@ -417,6 +368,119 @@ pub fn assemble_final_video_sync(
             stderr.trim().chars().take(500).collect::<String>()
         ));
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_final_video_with_bins(
+    clips: &[PathBuf],
+    scripts: &[String],
+    out_mp4: &Path,
+    out_srt: &Path,
+    out_ass: &Path,
+    bgm_path: Option<&Path>,
+    bgm_volume: f64,
+    burn_subtitles: bool,
+    ffmpeg_bin: &Path,
+    primary_encoder_args: &[&str],
+) -> Result<AssembleResult, String> {
+    if clips.is_empty() {
+        return Err("At least one clip is required to assemble the final video".to_string());
+    }
+    if clips.len() != scripts.len() {
+        return Err("clips and scripts must have identical lengths".to_string());
+    }
+    for p in clips {
+        if !p.is_file() {
+            return Err(format!("Clip file not found: {}", p.display()));
+        }
+    }
+    if let Some(bgm) = bgm_path {
+        if !bgm.is_file() {
+            return Err(format!("BGM file not found: {}", bgm.display()));
+        }
+    }
+
+    for target in [out_mp4, out_srt, out_ass] {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+
+    // Probe all clips upfront to build exact timeline & detect whether any clip lacks native audio
+    let mut probes: Vec<VideoProbeInfo> = Vec::with_capacity(clips.len());
+    let mut clip_durations: Vec<f64> = Vec::with_capacity(clips.len());
+    let mut segment_timings: Vec<(f64, f64, String)> = Vec::with_capacity(clips.len());
+    let mut cursor = 0.0f64;
+
+    for (clip, script) in clips.iter().zip(scripts.iter()) {
+        let info = probe_video_sync(clip)?;
+        let dur = (info.duration_sec.max(0.5) * 1000.0).round() / 1000.0;
+        let start = (cursor * 1000.0).round() / 1000.0;
+        let end = ((cursor + dur) * 1000.0).round() / 1000.0;
+        cursor = end;
+        clip_durations.push(dur);
+        segment_timings.push((start, end, script.clone()));
+        probes.push(info);
+    }
+
+    let srt_text = format_srt(&segment_timings);
+    let ass_text = format_ass(&segment_timings);
+    fs::write(out_srt, &srt_text).map_err(|e| e.to_string())?;
+    fs::write(out_ass, &ass_text).map_err(|e| e.to_string())?;
+
+    let has_non_empty_captions = segment_timings.iter().any(|(_, _, t)| !t.trim().is_empty());
+    let want_subs = burn_subtitles && has_non_empty_captions;
+    let mut actual_burned = want_subs;
+
+    let mut last_err = run_assemble_ffmpeg_cmd(
+        ffmpeg_bin,
+        clips,
+        &probes,
+        &clip_durations,
+        cursor,
+        out_mp4,
+        out_ass,
+        bgm_path,
+        bgm_volume,
+        want_subs,
+        primary_encoder_args,
+    );
+
+    if last_err.is_err() && primary_encoder_args != SOFTWARE_H264_ARGS {
+        last_err = run_assemble_ffmpeg_cmd(
+            ffmpeg_bin,
+            clips,
+            &probes,
+            &clip_durations,
+            cursor,
+            out_mp4,
+            out_ass,
+            bgm_path,
+            bgm_volume,
+            want_subs,
+            SOFTWARE_H264_ARGS,
+        );
+    }
+
+    if last_err.is_err() && want_subs {
+        actual_burned = false;
+        last_err = run_assemble_ffmpeg_cmd(
+            ffmpeg_bin,
+            clips,
+            &probes,
+            &clip_durations,
+            cursor,
+            out_mp4,
+            out_ass,
+            bgm_path,
+            bgm_volume,
+            false,
+            SOFTWARE_H264_ARGS,
+        );
+    }
+
+    last_err?;
 
     let final_info = probe_video_sync(out_mp4)?;
     Ok(AssembleResult {
@@ -434,8 +498,35 @@ pub fn assemble_final_video_sync(
         duration_sec: final_info.duration_sec,
         clip_durations,
         bgm_applied: bgm_path.is_some(),
-        subtitles_burned: do_burn_subs,
+        subtitles_burned: actual_burned,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_final_video_sync(
+    clips: &[PathBuf],
+    scripts: &[String],
+    out_mp4: &Path,
+    out_srt: &Path,
+    out_ass: &Path,
+    bgm_path: Option<&Path>,
+    bgm_volume: f64,
+    burn_subtitles: bool,
+) -> Result<AssembleResult, String> {
+    let ffmpeg = crate::config::find_tool_binary("ffmpeg", None)
+        .ok_or_else(|| "ffmpeg is not installed or not on PATH".to_string())?;
+    assemble_final_video_with_bins(
+        clips,
+        scripts,
+        out_mp4,
+        out_srt,
+        out_ass,
+        bgm_path,
+        bgm_volume,
+        burn_subtitles,
+        &ffmpeg,
+        detect_best_h264_encoder_args(),
+    )
 }
 
 pub fn crop_edge_watermark_sync(clip_in: &Path, clip_out: &Path) -> Result<PathBuf, String> {
@@ -445,8 +536,8 @@ pub fn crop_edge_watermark_sync(clip_in: &Path, clip_out: &Path) -> Result<PathB
     if let Some(parent) = clip_out.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let ffmpeg = which::which("ffmpeg")
-        .map_err(|_| "ffmpeg is not installed or not on PATH".to_string())?;
+    let ffmpeg = crate::config::find_tool_binary("ffmpeg", None)
+        .ok_or_else(|| "ffmpeg is not installed or not on PATH".to_string())?;
     let info = probe_video_sync(clip_in)?;
 
     let vf = format!(
@@ -602,5 +693,62 @@ mod tests {
         let zip_path = tmp.path().join("bundle.zip");
         build_clips_zip_sync(&[c0, c1], &out_srt, &zip_path).unwrap();
         assert!(zip_path.is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_assembler_falls_back_to_software_libx264_and_no_subtitles_when_primary_encoder_or_filter_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = GflowRunner::new(true);
+        let f0 = tmp.path().join("f0.png");
+        let c0 = tmp.path().join("c0.mp4");
+        runner
+            .generate_image_i2i("p0", &[], &f0, "p", "default", "nano3", "9:16", "Cảnh 1", "Serum")
+            .await
+            .unwrap();
+        runner
+            .generate_video_i2v(&f0, "m0", &c0, "p", "default", "omni-1.2", Some(3), "9:16")
+            .await
+            .unwrap();
+
+        let real_ffmpeg = which::which("ffmpeg").expect("ffmpeg must be installed");
+        let wrapper = tmp.path().join("ffmpeg_no_libass.sh");
+        let script = format!(
+            "#!/usr/bin/env sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *subtitles=*) echo \"No such filter: 'subtitles'\" >&2; exit 1 ;;\n    h264_fake_hw) echo \"Unknown encoder 'h264_fake_hw'\" >&2; exit 1 ;;\n  esac\ndone\nexec \"{}\" \"$@\"\n",
+            real_ffmpeg.display()
+        );
+        fs::write(&wrapper, script).unwrap();
+        let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms).unwrap();
+
+        let out_mp4 = tmp.path().join("final.mp4");
+        let out_srt = tmp.path().join("subtitles.srt");
+        let out_ass = tmp.path().join("subtitles.ass");
+
+        let res = assemble_final_video_with_bins(
+            &[c0],
+            &["Câu thoại test fallback phụ đề".to_string()],
+            &out_mp4,
+            &out_srt,
+            &out_ass,
+            None,
+            0.14,
+            true,
+            &wrapper,
+            &["-c:v", "h264_fake_hw"],
+        )
+        .expect("assembler should fall back to libx264 without subtitles filter");
+
+        assert_eq!(res.width, 1080);
+        assert_eq!(res.height, 1920);
+        assert!(res.has_audio);
+        assert_eq!(res.audio_channels, 2);
+        assert!(!res.subtitles_burned);
+        assert!(out_mp4.is_file());
+        assert!(out_srt.is_file());
+        assert!(out_ass.is_file());
     }
 }

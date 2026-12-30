@@ -3,6 +3,7 @@ import type {
   CharacterMode,
   CharacterProfile,
   CreateRunPayload,
+  PreflightResult,
   RunMode,
   TrendFormula,
 } from '../types';
@@ -19,6 +20,8 @@ interface Step1InputProps {
   pinnedFormula: TrendFormula | null;
   onClearPinnedFormula: () => void;
   defaultRunMode: RunMode;
+  preflight?: PreflightResult | null;
+  onOpenConnections?: () => void;
   submitting: boolean;
   error: string | null;
   onSubmit: (payload: CreateRunPayload) => Promise<void>;
@@ -31,6 +34,8 @@ export function Step1Input({
   pinnedFormula,
   onClearPinnedFormula,
   defaultRunMode,
+  preflight = null,
+  onOpenConnections,
   submitting,
   error,
   onSubmit,
@@ -125,6 +130,24 @@ export function Step1Input({
   };
 
   const displayError = localError || error;
+  const missingFfmpeg = preflight !== null && !preflight.ffmpeg?.installed;
+  const missingIssues: string[] = [];
+  if (preflight !== null) {
+    if (missingFfmpeg) {
+      missingIssues.push('ffmpeg chưa có trên PATH');
+    }
+    if (runMode === 'auto') {
+      if (!preflight.gflow?.installed) {
+        missingIssues.push('gflow-cli chưa cài đặt');
+      } else if (!preflight.gflow?.authenticated) {
+        missingIssues.push('gflow-cli chưa đăng nhập');
+      }
+      if (!preflight.agy?.installed) {
+        missingIssues.push('agy CLI chưa cài đặt');
+      }
+    }
+  }
+  const showReadinessHint = missingIssues.length > 0;
 
   return (
     <section className="step1-wrap" aria-labelledby="step1-heading">
@@ -332,6 +355,41 @@ export function Step1Input({
                 />
               </div>
             </div>
+          </div>
+        )}
+
+        {showReadinessHint && (
+          <div
+            className="banner banner-amber"
+            role="status"
+            style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'flex-start', gap: 8 }}>
+              <AlertIcon size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+              <span>{missingIssues.join(' · ')}.</span>
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              {!missingFfmpeg && runMode === 'auto' && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 11.5, padding: '4px 10px' }}
+                  onClick={() => setRunMode('demo')}
+                >
+                  Dùng thử Demo nhanh
+                </button>
+              )}
+              {onOpenConnections && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 11.5, padding: '4px 10px' }}
+                  onClick={onOpenConnections}
+                >
+                  Mở Kết nối &amp; Tín dụng
+                </button>
+              )}
+            </span>
           </div>
         )}
 

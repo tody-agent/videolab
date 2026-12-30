@@ -17,7 +17,7 @@
   - **Chặng 1 (Pre-Video Frame QA):** Soi từng frame `nano3` so với ảnh sản phẩm gốc (tối đa 2 lượt tự sửa). Nếu vẫn lỗi sẽ **dừng cứng tại Bước 3** để bảo vệ credit video.
   - **Chặng 2 (Final Video & TikTok Shop Policy QA):** Đối chiếu toàn bộ `final.mp4` (hình ảnh, chữ nhãn, watermark và âm thanh gốc tiếng Việt), tự động làm sạch lời thoại và render lại clip vi phạm. Chặn cứng nút Xuất `.mp4` và `.zip` nếu còn vi phạm cứng (`policy_blocked`); cổng xác nhận rõ ràng nếu chỉ còn cảnh báo mềm (`+0 win_score`).
 
-## Tải bản cài đặt sẵn (Native 1-file — không cần Python, không cần Chrome)
+## Tải bản cài đặt sẵn (Native 1-file — tích hợp sẵn `ffmpeg` & `ffprobe`)
 
 Tải bản mới nhất tại **[GitHub Releases](https://github.com/tody-agent/videolab/releases/latest)**:
 
@@ -53,14 +53,14 @@ scripts\start.bat
 
 ## Cài đặt công cụ chạy thực tế (`gflow-cli` + `agy CLI`)
 
-Chế độ **Demo nhanh** hoạt động ngay lập tức mà không cần đăng nhập (tự tạo video mẫu `1080×1920` kèm âm thanh stereo gốc). Để chạy chế độ **Tự động**:
+Bản cài đặt desktop đã tích hợp sẵn `ffmpeg` và `ffprobe` (chế độ **Demo nhanh** và tải file `.mp4` hoạt động ngay mà không cần cài thêm). Nếu chạy từ mã nguồn hoặc dùng chế độ **Tự động**:
 
 1. Cài và đăng nhập **`gflow-cli`**:
    ```bash
    gflow auth login --browser chrome
    gflow auth status --profile default
    ```
-2. Đảm bảo **`agy CLI`**, **`ffmpeg`** và **`yt-dlp`** đã có trên `PATH`:
+2. Đảm bảo **`agy CLI`** và **`yt-dlp`** (kèm `ffmpeg` nếu chạy từ mã nguồn) đã có trên `PATH`:
    ```bash
    agy --version
    ffmpeg -version

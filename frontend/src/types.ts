@@ -459,6 +459,7 @@ export interface PreflightResult {
   edge_tts?: { installed: boolean };
   forensics_engine?: { installed: boolean; mode?: string };
   rea_video: ToolCheck;
+  installed_tools?: string[];
   settings: AppSettings;
 }
 

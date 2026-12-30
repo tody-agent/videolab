@@ -4322,7 +4322,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "videolab-core"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "ab_glyph",
  "axum",
@@ -4352,7 +4352,7 @@ dependencies = [
 
 [[package]]
 name = "videolab-forensics"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "rustfft",
  "serde",
@@ -4363,7 +4363,7 @@ dependencies = [
 
 [[package]]
 name = "videolab-studio"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "axum",
  "serde",

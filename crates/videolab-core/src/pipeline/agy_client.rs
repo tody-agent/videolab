@@ -469,7 +469,7 @@ impl AgyClient {
         if self.responder.is_some() {
             return true;
         }
-        which::which(&self.bin_name).is_ok()
+        crate::config::find_tool_binary(&self.bin_name, None).is_some()
     }
 
     fn compute_cache_key(&self, prompt: &str, media: &[(PathBuf, String)]) -> Result<String, AgyError> {
@@ -593,7 +593,7 @@ impl AgyClient {
         prompt: &str,
         media: &[(PathBuf, String)],
     ) -> Result<serde_json::Map<String, serde_json::Value>, AgyError> {
-        let bin = which::which(&self.bin_name).map_err(|_| AgyError {
+        let bin = crate::config::find_tool_binary(&self.bin_name, None).ok_or_else(|| AgyError {
             message: "agy CLI is not installed or not on PATH".to_string(),
             signed_out: false,
         })?;

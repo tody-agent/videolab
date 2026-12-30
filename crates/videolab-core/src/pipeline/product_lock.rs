@@ -84,8 +84,8 @@ fn extract_candidate_frames_sync(
     refs_dir: &Path,
     forensics: Option<&VideoForensicsReport>,
 ) -> Result<Vec<PathBuf>, String> {
-    let ffmpeg = which::which("ffmpeg")
-        .map_err(|_| "ffmpeg is not installed or not on PATH".to_string())?;
+    let ffmpeg = crate::config::find_tool_binary("ffmpeg", None)
+        .ok_or_else(|| "ffmpeg is not installed or not on PATH".to_string())?;
     let info = probe_video_sync(source_video)?;
     let duration = info.duration_sec.max(0.5);
     let timestamps = select_candidate_timestamps(duration, forensics);
