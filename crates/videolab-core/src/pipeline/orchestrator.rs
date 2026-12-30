@@ -2218,8 +2218,8 @@ impl PipelineOrchestrator {
                 Some(fid) if !fid.is_empty() => self.db.get_trend_formula(fid).ok().flatten(),
                 _ => None,
             };
-            let comparison = self
-                .compute_and_store_output_forensics(
+            let staged_forensics = self
+                .compute_output_forensics(
                     run_id,
                     &staged_mp4,
                     &asm_clips_for_forensics,
@@ -2240,7 +2240,7 @@ impl PipelineOrchestrator {
                 &prod_lock,
                 &self.agy,
                 demo_mode,
-                comparison.as_ref(),
+                staged_forensics.as_ref().map(|(_, cmp)| cmp),
             )
             .await?;
 
@@ -2286,6 +2286,16 @@ impl PipelineOrchestrator {
                     ..Default::default()
                 },
             )?;
+            if let Some((ref out_report, ref cmp)) = staged_forensics {
+                let updated_status = if qa2.hard_blocked {
+                    "policy_blocked"
+                } else if qa2.has_soft_warnings {
+                    "completed_with_warnings"
+                } else {
+                    "completed"
+                };
+                self.store_and_emit_output_forensics(run_id, out_report, cmp, updated_status);
+            }
             return self.finalize_run_after_qa2(run_id, qa2, true);
         }
 
@@ -2459,7 +2469,7 @@ impl PipelineOrchestrator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn compute_and_store_output_forensics(
+    async fn compute_output_forensics(
         &self,
         run_id: &str,
         final_mp4: &Path,
@@ -2471,7 +2481,7 @@ impl PipelineOrchestrator {
         voice_preset: &str,
         bgm_enabled: bool,
         skipped_ingest: bool,
-    ) -> Option<RemakeComparisonReport> {
+    ) -> Option<(VideoForensicsReport, RemakeComparisonReport)> {
         let known_boundaries = build_known_boundaries(clip_durations);
         let mp4_clone = final_mp4.to_path_buf();
         let analyzed = tokio::time::timeout(
@@ -2568,7 +2578,16 @@ impl PipelineOrchestrator {
             raw_clip_rms_dbfs: &raw_clip_rms_dbfs,
         };
         let comparison = compare_remake(target, &output_report, &ctx);
+        Some((output_report, comparison))
+    }
 
+    fn store_and_emit_output_forensics(
+        &self,
+        run_id: &str,
+        output_report: &VideoForensicsReport,
+        comparison: &RemakeComparisonReport,
+        emit_status: &str,
+    ) {
         if let Err(e) = self.db.update_run(
             run_id,
             RunPatch {
@@ -2589,7 +2608,7 @@ impl PipelineOrchestrator {
                 output_report.shots.len()
             ),
             Some(4),
-            Some("running"),
+            Some(emit_status),
             serde_json::json!({
                 "overall_match_score": comparison.overall_match_score,
                 "compared_against": comparison.compared_against,
@@ -2598,6 +2617,37 @@ impl PipelineOrchestrator {
                 "analysis_ms": output_report.analysis_ms,
             }),
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn compute_and_store_output_forensics(
+        &self,
+        run_id: &str,
+        final_mp4: &Path,
+        clip_paths: &[PathBuf],
+        clip_durations: &[f64],
+        shots: &[crate::models::ShotSpec],
+        source_forensics: Option<&VideoForensicsReport>,
+        pinned_formula: Option<&crate::models::TrendFormula>,
+        voice_preset: &str,
+        bgm_enabled: bool,
+        skipped_ingest: bool,
+    ) -> Option<RemakeComparisonReport> {
+        let (output_report, comparison) = self
+            .compute_output_forensics(
+                run_id,
+                final_mp4,
+                clip_paths,
+                clip_durations,
+                shots,
+                source_forensics,
+                pinned_formula,
+                voice_preset,
+                bgm_enabled,
+                skipped_ingest,
+            )
+            .await?;
+        self.store_and_emit_output_forensics(run_id, &output_report, &comparison, "running");
         Some(comparison)
     }
 
@@ -2786,12 +2836,13 @@ mod tests {
         assert!(regen_cmp.overall_match_score <= 100);
 
         let events_after = state.orchestrator.get_event_history(&run_id);
-        assert_eq!(
-            events_after
-                .iter()
-                .filter(|e| e.event_type == "output_forensics_ready")
-                .count(),
-            2
-        );
+        let out_events: Vec<_> = events_after
+            .iter()
+            .filter(|e| e.event_type == "output_forensics_ready")
+            .collect();
+        assert_eq!(out_events.len(), 2);
+        assert_eq!(out_events[0].status.as_deref(), Some("running"));
+        assert_eq!(out_events[1].status.as_deref(), Some("completed"));
+        assert_ne!(out_events[1].status.as_deref(), Some("running"));
     }
 }
