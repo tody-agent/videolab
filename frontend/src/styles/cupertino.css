@@ -1553,6 +1553,7 @@ dialog.forensics-dialog:modal {
 }
 
 .forensics-table-wrap {
+  flex-shrink: 0;
   overflow: auto;
   max-inline-size: 100%;
   max-block-size: min(360px, 48dvh);
