@@ -253,13 +253,14 @@ pub fn decompress_and_verify_gz_file(
         ));
     }
 
+    let mut created = false;
     let result = (|| -> Result<u64, String> {
         let src = File::open(gz_path)
             .map_err(|e| format!("failed to open gzip archive {}: {e}", gz_path.display()))?;
         let mut decoder = GzDecoder::new(BufReader::new(src));
 
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -268,6 +269,7 @@ pub fn decompress_and_verify_gz_file(
         let mut out = opts
             .open(dest_tmp)
             .map_err(|e| format!("failed to create temp file {}: {e}", dest_tmp.display()))?;
+        created = true;
 
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; DECOMPRESS_BUF_BYTES];
@@ -326,7 +328,7 @@ pub fn decompress_and_verify_gz_file(
         Ok(total)
     })();
 
-    if result.is_err() {
+    if result.is_err() && created {
         let _ = fs::remove_file(dest_tmp);
     }
     result
@@ -981,6 +983,28 @@ mod tests {
         let dest_big = tmp.path().join("big.bin");
         assert!(decompress_and_verify_gz_file(&big_gz, &dest_big, &big_sha, 64).is_err());
         assert!(!dest_big.exists());
+    }
+
+    #[test]
+    fn test_decompress_and_verify_preserves_preexisting_dest_tmp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = b"tinyasr valid payload";
+        let expected_sha = sha256_hex(payload);
+
+        let existing_content = b"pre-existing-untouched-bytes";
+        let dest_tmp = tmp.path().join("existing.tmp");
+        fs::write(&dest_tmp, existing_content).unwrap();
+
+        // Missing gz_path must return Err and leave pre-existing dest_tmp intact.
+        let missing_gz = tmp.path().join("does_not_exist.gz");
+        assert!(decompress_and_verify_gz_file(&missing_gz, &dest_tmp, &expected_sha, 1024).is_err());
+        assert_eq!(fs::read(&dest_tmp).unwrap(), existing_content);
+
+        // Valid gz_path with pre-existing dest_tmp must return Err (create_new) without overwriting.
+        let valid_gz = tmp.path().join("valid.bin.gz");
+        write_gz(&valid_gz, payload);
+        assert!(decompress_and_verify_gz_file(&valid_gz, &dest_tmp, &expected_sha, 1024).is_err());
+        assert_eq!(fs::read(&dest_tmp).unwrap(), existing_content);
     }
 
     #[test]

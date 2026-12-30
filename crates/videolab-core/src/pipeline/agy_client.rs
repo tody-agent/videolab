@@ -145,26 +145,17 @@ fn build_effective_prompt(prompt: &str, has_media: bool) -> String {
     }
 }
 
-/// Escapes closing `</untrusted_reference_data>` tags (case-insensitively) and truncates
-/// to at most `max_chars` Unicode scalar values so untrusted text stays bounded and
-/// cannot break out of its delimiter block.
+/// Escapes closing `</untrusted_reference_data>` tags (case-insensitively, including
+/// optional whitespace) and truncates to at most `max_chars` Unicode scalar values so
+/// untrusted text stays bounded and cannot break out of its delimiter block.
 pub fn sanitize_untrusted_text(text: &str, max_chars: usize) -> String {
     if max_chars == 0 || text.is_empty() {
         return String::new();
     }
-    const CLOSE_TAG_LEN: usize = "</untrusted_reference_data>".len();
-    let bounded_input: String = text
-        .chars()
-        .take(max_chars.saturating_add(CLOSE_TAG_LEN))
-        .collect();
     static CLOSE_TAG_RE: OnceLock<Regex> = OnceLock::new();
-    let re = CLOSE_TAG_RE.get_or_init(|| {
-        RegexBuilder::new(r"</untrusted_reference_data>")
-            .case_insensitive(true)
-            .build()
-            .unwrap()
-    });
-    let escaped = re.replace_all(&bounded_input, "&lt;/untrusted_reference_data&gt;");
+    let re = CLOSE_TAG_RE
+        .get_or_init(|| Regex::new(r"(?i)</\s*untrusted_reference_data\s*>").unwrap());
+    let escaped = re.replace_all(text, "&lt;/untrusted_reference_data&gt;");
     if escaped.chars().count() <= max_chars {
         escaped.into_owned()
     } else {
@@ -997,5 +988,35 @@ mod tests {
         let utf8_long = "Đường dẫn 你好 🎉 ".repeat(200);
         let trunc = sanitize_untrusted_text(&utf8_long, 123);
         assert_eq!(trunc.chars().count(), 123);
+    }
+
+    #[test]
+    fn test_sanitize_untrusted_text_escapes_whitespace_padded_close_tags() {
+        let close_re = Regex::new(r"(?i)</\s*untrusted_reference_data\s*>").unwrap();
+
+        let padded_space = sanitize_untrusted_text("pre </ untrusted_reference_data > post", 100);
+        assert_eq!(padded_space, "pre &lt;/untrusted_reference_data&gt; post");
+        assert!(!close_re.is_match(&padded_space));
+
+        let padded_newline = sanitize_untrusted_text("pre </untrusted_reference_data\n> post", 100);
+        assert_eq!(
+            padded_newline,
+            "pre &lt;/untrusted_reference_data&gt; post"
+        );
+        assert!(!close_re.is_match(&padded_newline));
+
+        // Padded tag wider than the old lookahead window straddling max_chars must still be escaped first.
+        let wide_straddle = format!("{}</{}untrusted_reference_data\n>tail", "a".repeat(20), " ".repeat(40));
+        let capped = sanitize_untrusted_text(&wide_straddle, 25);
+        assert_eq!(capped.chars().count(), 25);
+        assert!(capped.ends_with("&lt;/"));
+        assert!(!close_re.is_match(&capped));
+
+        // Truncation landing inside the replacement entity must not leave a raw closing tag.
+        let mid_straddle = format!("{}</ untrusted_reference_data\n>tail", "a".repeat(20));
+        let capped_mid = sanitize_untrusted_text(&mid_straddle, 50);
+        assert_eq!(capped_mid.chars().count(), 50);
+        assert!(capped_mid.ends_with("&lt;/untrusted_reference_data&"));
+        assert!(!close_re.is_match(&capped_mid));
     }
 }

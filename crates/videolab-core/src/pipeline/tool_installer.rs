@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::future::Future;
 use std::io::ErrorKind;
@@ -297,6 +298,30 @@ fn validate_target_not_symlink(target: &Path) -> Result<bool, String> {
     }
 }
 
+const ASR_MAX_ARCHIVE_BYTES: &str = "134217728"; // 128 MiB; largest .gz model is 37.2 MiB
+
+fn build_asr_curl_args(url: &str, dest_gz: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("-fL"),
+        OsString::from("--proto"),
+        OsString::from("=https"),
+        OsString::from("--proto-redir"),
+        OsString::from("=https"),
+        OsString::from("--max-filesize"),
+        OsString::from(ASR_MAX_ARCHIVE_BYTES),
+        OsString::from("--retry"),
+        OsString::from("2"),
+        OsString::from("--connect-timeout"),
+        OsString::from("20"),
+        OsString::from("--max-time"),
+        OsString::from("300"),
+        OsString::from("-o"),
+        dest_gz.as_os_str().to_os_string(),
+        OsString::from("--"),
+        OsString::from(url),
+    ]
+}
+
 async fn download_asr_archive_curl(url: &str, dest_gz: &Path) -> Result<(), String> {
     if fs::symlink_metadata(dest_gz).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!(
@@ -307,18 +332,7 @@ async fn download_asr_archive_curl(url: &str, dest_gz: &Path) -> Result<(), Stri
     let _ = fs::remove_file(dest_gz);
 
     let out = Command::new("curl")
-        .args([
-            "-fL",
-            "--retry",
-            "2",
-            "--connect-timeout",
-            "20",
-            "--max-time",
-            "300",
-            "-o",
-        ])
-        .arg(dest_gz)
-        .arg(url)
+        .args(build_asr_curl_args(url, dest_gz))
         .output()
         .await
         .map_err(|e| format!("Không thể gọi curl để tải {url}: {e}"))?;
@@ -676,5 +690,29 @@ mod tests {
         .await
         .unwrap_err();
         assert!(target_err.to_lowercase().contains("symlink"), "{target_err}");
+    }
+
+    #[test]
+    fn test_build_asr_curl_args_hardens_redirects_size_and_url_delimiter() {
+        let url = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/deadbeef/models/vi.tzf.gz";
+        let dest = Path::new("/tmp/models/vi.tzf.gz.part");
+        let args: Vec<String> = build_asr_curl_args(url, dest)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let has_pair = |flag: &str, value: &str| {
+            args.windows(2).any(|w| w[0] == flag && w[1] == value)
+        };
+
+        assert!(args.iter().any(|a| a == "-fL"));
+        assert!(has_pair("--proto", "=https"));
+        assert!(has_pair("--proto-redir", "=https"));
+        assert!(has_pair("--max-filesize", "134217728"));
+        assert!(has_pair("--retry", "2"));
+        assert!(has_pair("--connect-timeout", "20"));
+        assert!(has_pair("--max-time", "300"));
+        assert!(has_pair("-o", "/tmp/models/vi.tzf.gz.part"));
+        assert_eq!(&args[args.len() - 2..], &["--", url]);
     }
 }
