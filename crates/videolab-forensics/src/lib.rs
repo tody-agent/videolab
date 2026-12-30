@@ -121,6 +121,37 @@ fn aggregate_spatial_and_peak(
     )
 }
 
+fn analyzed_duration_sec(probe: &MediaProbe) -> f64 {
+    if probe.truncated {
+        probe.duration_sec.min(MAX_ANALYSIS_SEC)
+    } else {
+        probe.duration_sec
+    }
+}
+
+fn handle_audio_decode_result(
+    decode_res: Result<Vec<f32>, String>,
+    cut_times_sec: &[f64],
+    warnings: &mut Vec<String>,
+) -> (bool, Option<Vec<f32>>, Option<AudioForensics>) {
+    match decode_res {
+        Ok(pcm) if pcm.is_empty() => {
+            warnings.push(WARNING_NO_AUDIO.to_string());
+            (false, None, None)
+        }
+        Ok(pcm) => {
+            let report = analyze_audio_pcm(&pcm, AUDIO_SAMPLE_RATE, cut_times_sec);
+            (true, Some(pcm), Some(report))
+        }
+        Err(e) => {
+            warnings.push(format!(
+                "Không thể giải mã kênh âm thanh — chỉ phân tích hình ảnh và nhịp cắt ({e})."
+            ));
+            (false, None, None)
+        }
+    }
+}
+
 pub fn analyze_video(
     path: &Path,
     known_boundaries: Option<&[(f64, f64)]>,
@@ -169,8 +200,8 @@ pub fn analyze_video(
         Ok(())
     })?;
 
-    let shot_bounds =
-        detect_shots_and_transitions(&thumbs, probe.duration_sec, known_boundaries);
+    let analyzed_dur = analyzed_duration_sec(&probe);
+    let shot_bounds = detect_shots_and_transitions(&thumbs, analyzed_dur, known_boundaries);
     let cut_times_sec: Vec<f64> = shot_bounds
         .iter()
         .filter(|s| s.0 > 0 && s.1.is_finite() && s.1 > 0.0)
@@ -178,14 +209,8 @@ pub fn analyze_video(
         .collect();
 
     let (has_audio, pcm_opt, audio) = if probe.has_audio {
-        let pcm = decode_audio_mono_22k_sync(path, &probe, DEFAULT_PIPELINE_TIMEOUT)?;
-        if pcm.is_empty() {
-            warnings.push(WARNING_NO_AUDIO.to_string());
-            (false, None, None)
-        } else {
-            let report = analyze_audio_pcm(&pcm, AUDIO_SAMPLE_RATE, &cut_times_sec);
-            (true, Some(pcm), Some(report))
-        }
+        let decode_res = decode_audio_mono_22k_sync(path, &probe, DEFAULT_PIPELINE_TIMEOUT);
+        handle_audio_decode_result(decode_res, &cut_times_sec, &mut warnings)
     } else {
         warnings.push(WARNING_NO_AUDIO.to_string());
         (false, None, None)
@@ -401,6 +426,66 @@ mod tests {
         assert!(!report.shots.is_empty());
         assert!(report.shots[0].rms_dbfs.is_some_and(|v| v > -40.0));
         assert!(report.warnings.is_empty());
+    }
+
+    #[test]
+    fn test_truncated_video_clamps_last_shot_to_max_analysis_sec() {
+        let probe = MediaProbe {
+            duration_sec: 240.0,
+            width: 320,
+            height: 180,
+            fps: 12.0,
+            has_audio: false,
+            truncated: true,
+        };
+        let thumbs = vec![
+            Thumb96 {
+                timestamp_sec: 0.0,
+                width: 4,
+                height: 4,
+                gray: vec![20; 16],
+                hist64: {
+                    let mut h = [0.0; 64];
+                    h[0] = 1.0;
+                    h
+                },
+                mean_luma: 20.0,
+            },
+            Thumb96 {
+                timestamp_sec: 179.9,
+                width: 4,
+                height: 4,
+                gray: vec![20; 16],
+                hist64: {
+                    let mut h = [0.0; 64];
+                    h[0] = 1.0;
+                    h
+                },
+                mean_luma: 20.0,
+            },
+        ];
+        let clamped_dur = analyzed_duration_sec(&probe);
+        assert_eq!(clamped_dur, MAX_ANALYSIS_SEC);
+        let bounds = detect_shots_and_transitions(&thumbs, clamped_dur, None);
+        assert_eq!(bounds.len(), 1);
+        assert!((bounds[0].2 - MAX_ANALYSIS_SEC).abs() < 1e-6);
+        assert!(bounds[0].2 < probe.duration_sec);
+    }
+
+    #[test]
+    fn test_audio_decode_error_degrades_gracefully_with_warning() {
+        let mut warnings = Vec::new();
+        let (has_audio, pcm_opt, audio) = handle_audio_decode_result(
+            Err("corrupt aac header".to_string()),
+            &[],
+            &mut warnings,
+        );
+        assert!(!has_audio);
+        assert!(pcm_opt.is_none());
+        assert!(audio.is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Không thể giải mã kênh âm thanh"));
+        assert!(warnings[0].contains("corrupt aac header"));
     }
 }
 

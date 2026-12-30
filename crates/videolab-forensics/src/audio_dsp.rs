@@ -89,11 +89,13 @@ struct FrameFeatures {
 }
 
 fn compute_stft_hpss_features(
-    clean: &[f32],
+    samples: &[f32],
     sample_rate: u32,
     fft: &Arc<dyn Fft<f32>>,
 ) -> FrameFeatures {
-    let n_frames = (clean.len() - N_FFT) / HOP + 1;
+    const RING_LEN: usize = HPSS_RADIUS * 2 + 1;
+
+    let n_frames = (samples.len() - N_FFT) / HOP + 1;
     let n_bins = N_FFT / 2 + 1;
     let sr = sample_rate as f64;
     let win = hann_window(N_FFT);
@@ -105,31 +107,13 @@ fn compute_stft_hpss_features(
     let speech_lo = ((300.0 / freq_step).ceil() as usize).clamp(1, n_bins - 1);
     let speech_hi = ((3400.0 / freq_step).floor() as usize).clamp(speech_lo, n_bins - 1);
 
-    let mut mag_spec = vec![0.0f32; n_frames * n_bins];
+    // Rolling 17-row magnitude ring buffer (~35 KB) instead of storing all n_frames rows.
+    let mut ring = vec![0.0f32; RING_LEN * n_bins];
     let mut frame_rms = Vec::with_capacity(n_frames);
     let mut times_sec = Vec::with_capacity(n_frames);
     let mut fft_buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
+    let mut next_to_compute = 0usize;
 
-    for t in 0..n_frames {
-        let start = t * HOP;
-        let slice = &clean[start..start + N_FFT];
-        let mut sq = 0.0f64;
-        for (i, (&x, &w)) in slice.iter().zip(win.iter()).enumerate() {
-            let xf = x as f64;
-            sq += xf * xf;
-            fft_buf[i] = Complex::new(x * w, 0.0);
-        }
-        frame_rms.push((sq / N_FFT as f64).sqrt());
-        times_sec.push((start + N_FFT / 2) as f64 / sr);
-
-        fft.process(&mut fft_buf);
-        let row = &mut mag_spec[t * n_bins..(t + 1) * n_bins];
-        for (dst, c) in row.iter_mut().zip(fft_buf.iter().take(n_bins)) {
-            *dst = c.norm();
-        }
-    }
-
-    // Stream HPSS soft-masking frame by frame without allocating full H/P matrices.
     let mut speech_band_rms = Vec::with_capacity(n_frames);
     let mut speech_band_ratio = Vec::with_capacity(n_frames);
     let mut harm_ratio = Vec::with_capacity(n_frames);
@@ -141,12 +125,36 @@ fn compute_stft_hpss_features(
     let mut prev_p_mag = vec![0.0f32; n_bins];
     let mut prev_raw_mag = vec![0.0f32; n_bins];
     let mut curr_p_mag = vec![0.0f32; n_bins];
-    let mut med_buf = [0.0f32; HPSS_RADIUS * 2 + 1];
+    let mut med_buf = [0.0f32; RING_LEN];
 
     for t in 0..n_frames {
-        let row_off = t * n_bins;
         let t_lo = t.saturating_sub(HPSS_RADIUS);
         let t_hi = (t + HPSS_RADIUS).min(n_frames - 1);
+
+        // Compute only new frames needed for [t_lo..=t_hi]; distance is <= RING_LEN - 1.
+        while next_to_compute <= t_hi {
+            let start = next_to_compute * HOP;
+            let slice = &samples[start..start + N_FFT];
+            let mut sq = 0.0f64;
+            for (i, (&raw, &w)) in slice.iter().zip(win.iter()).enumerate() {
+                let x = sanitize_sample(raw);
+                let xf = x as f64;
+                sq += xf * xf;
+                fft_buf[i] = Complex::new(x * w, 0.0);
+            }
+            frame_rms.push((sq / N_FFT as f64).sqrt());
+            times_sec.push((start + N_FFT / 2) as f64 / sr);
+
+            fft.process(&mut fft_buf);
+            let slot = next_to_compute % RING_LEN;
+            let row = &mut ring[slot * n_bins..(slot + 1) * n_bins];
+            for (dst, c) in row.iter_mut().zip(fft_buf.iter().take(n_bins)) {
+                *dst = c.norm();
+            }
+            next_to_compute += 1;
+        }
+
+        let row_off = (t % RING_LEN) * n_bins;
 
         let mut total_e = 0.0f64;
         let mut speech_e = 0.0f64;
@@ -158,7 +166,7 @@ fn compute_stft_hpss_features(
         let mut p_freq_sum = 0.0f64;
 
         for k in 0..n_bins {
-            let mag = mag_spec[row_off + k];
+            let mag = ring[row_off + k];
             let weight = if k == 0 || k + 1 == n_bins { 1.0 } else { 2.0 };
             let m_sq = (mag as f64) * (mag as f64) * weight;
             total_e += m_sq;
@@ -171,14 +179,14 @@ fn compute_stft_hpss_features(
                 let k_hi = (k + HPSS_RADIUS).min(n_bins - 1);
                 let mut f_len = 0usize;
                 for src_k in k_lo..=k_hi {
-                    med_buf[f_len] = mag_spec[row_off + src_k];
+                    med_buf[f_len] = ring[row_off + src_k];
                     f_len += 1;
                 }
                 let p_med = median_in_place(&mut med_buf[..f_len]);
 
                 let mut t_len = 0usize;
                 for src_t in t_lo..=t_hi {
-                    med_buf[t_len] = mag_spec[src_t * n_bins + k];
+                    med_buf[t_len] = ring[(src_t % RING_LEN) * n_bins + k];
                     t_len += 1;
                 }
                 let h_med = median_in_place(&mut med_buf[..t_len]);
@@ -763,28 +771,33 @@ pub fn analyze_audio_pcm(
         };
     }
 
-    let clean: Vec<f32> = samples.iter().copied().map(sanitize_sample).collect();
-    let duration_sec = clean.len() as f64 / sample_rate as f64;
+    let duration_sec = samples.len() as f64 / sample_rate as f64;
 
     let mut sum_sq = 0.0f64;
     let mut peak = 0.0f64;
-    for &s in &clean {
-        let v = s as f64;
+    for &raw in samples {
+        let v = sanitize_sample(raw) as f64;
         sum_sq += v * v;
         let a = v.abs();
         if a > peak {
             peak = a;
         }
     }
-    let rms = (sum_sq / clean.len() as f64).sqrt();
+    let rms = (sum_sq / samples.len() as f64).sqrt();
     let rms_dbfs = amp_to_dbfs(rms);
     let peak_dbfs = amp_to_dbfs(peak);
 
     // Compute silent_ratio across non-overlapping HOP chunks so short clips are exact.
     let mut silent_chunks = 0usize;
     let mut total_chunks = 0usize;
-    for chunk in clean.chunks(HOP) {
-        let c_sq: f64 = chunk.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    for chunk in samples.chunks(HOP) {
+        let c_sq: f64 = chunk
+            .iter()
+            .map(|&raw| {
+                let v = sanitize_sample(raw) as f64;
+                v * v
+            })
+            .sum();
         let c_rms = (c_sq / chunk.len() as f64).sqrt();
         if c_rms < SILENCE_FRAME_RMS {
             silent_chunks += 1;
@@ -797,7 +810,7 @@ pub fn analyze_audio_pcm(
         1.0
     };
 
-    if clean.len() < N_FFT || peak < 1e-5 {
+    if samples.len() < N_FFT || peak < 1e-5 {
         return AudioForensics {
             duration_sec,
             rms_dbfs,
@@ -815,7 +828,7 @@ pub fn analyze_audio_pcm(
 
     let mut planner = FftPlanner::<f32>::new();
     let stft_fft = planner.plan_fft_forward(N_FFT);
-    let feat = compute_stft_hpss_features(&clean, sample_rate, &stft_fft);
+    let feat = compute_stft_hpss_features(samples, sample_rate, &stft_fft);
     let (voice_segments, speech_ratio) =
         detect_voice_segments(&feat, sample_rate, duration_sec, &mut planner);
     let (music_present, bpm, beat_times_sec, beat_sync_ratio) =
