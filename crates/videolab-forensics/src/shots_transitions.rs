@@ -171,8 +171,13 @@ pub fn detect_active_crop_box(thumbs: &[Thumb96]) -> CropBox {
     }
 
     let max_samples = 24usize;
-    let step = (valid.len() / max_samples).max(1);
-    let sampled: Vec<&Thumb96> = valid.into_iter().step_by(step).take(max_samples).collect();
+    let sampled: Vec<&Thumb96> = if valid.len() <= max_samples {
+        valid
+    } else {
+        (0..max_samples)
+            .map(|k| valid[k * (valid.len() - 1) / (max_samples - 1)])
+            .collect()
+    };
     let ns = sampled.len() as f64;
 
     let row_is_flat = |y: usize| -> bool {
@@ -894,6 +899,32 @@ mod tests {
         assert_eq!(crop.h, h - 16);
         assert_eq!(crop.x, 0);
         assert_eq!(crop.w, w);
+    }
+
+    #[test]
+    fn test_detect_active_crop_box_samples_full_timeline() {
+        let w = 64usize;
+        let h = 48usize;
+        let mut thumbs = Vec::with_capacity(36);
+        for t in 0..36 {
+            let mut gray = vec![0u8; w * h];
+            let (y_start, y_end) = if t < 24 { (8, h - 8) } else { (0, h) };
+            for y in y_start..y_end {
+                for x in 0..w {
+                    gray[y * w + x] = ((x * 7 + y * 11 + t * 29) % 256) as u8;
+                }
+            }
+            thumbs.push(Thumb96 {
+                timestamp_sec: t as f64 * 0.1,
+                width: w,
+                height: h,
+                gray,
+                hist64: [1.0 / 64.0; 64],
+                mean_luma: 90.0,
+            });
+        }
+        let crop = detect_active_crop_box(&thumbs);
+        assert_eq!(crop, CropBox { x: 0, y: 0, w, h });
     }
 
     #[test]

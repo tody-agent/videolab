@@ -131,35 +131,43 @@ fn downscale_half(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
     (out, hw, hh)
 }
 
-fn select_shi_tomasi_corners(gray: &[f32], w: usize, h: usize) -> Vec<Corner> {
-    let mut gx = vec![0.0f32; w * h];
-    let mut gy = vec![0.0f32; w * h];
-    for y in 1..(h - 1) {
-        let row = y * w;
-        for x in 1..(w - 1) {
-            gx[row + x] = 0.5 * (gray[row + x + 1] - gray[row + x - 1]);
-            gy[row + x] = 0.5 * (gray[(y + 1) * w + x] - gray[(y - 1) * w + x]);
-        }
+#[inline]
+fn fill_grad_row(gray: &[f32], w: usize, y: usize, out: &mut [(f32, f32)]) {
+    let row = y * w;
+    let row_up = (y - 1) * w;
+    let row_dn = (y + 1) * w;
+    for x in 1..(w - 1) {
+        let ix = 0.5 * (gray[row + x + 1] - gray[row + x - 1]);
+        let iy = 0.5 * (gray[row_dn + x] - gray[row_up + x]);
+        out[x] = (ix, iy);
     }
+}
 
+fn select_shi_tomasi_corners(gray: &[f32], w: usize, h: usize) -> Vec<Corner> {
     let margin = 5usize;
     if w <= margin * 2 + 2 || h <= margin * 2 + 2 {
         return Vec::new();
     }
 
+    // Use a 3-row rolling gradient buffer (L1-resident) instead of two full-frame gx/gy vecs.
+    let mut grad_rows = [vec![(0.0f32, 0.0f32); w], vec![(0.0f32, 0.0f32); w], vec![(0.0f32, 0.0f32); w]];
+    fill_grad_row(gray, w, margin - 1, &mut grad_rows[0]);
+    fill_grad_row(gray, w, margin, &mut grad_rows[1]);
+
     let mut min_eig = vec![0.0f32; w * h];
     let mut max_response = 0.0f32;
     for y in margin..(h - margin) {
+        let slot_prev = (y - margin) % 3;
+        let slot_curr = (y + 1 - margin) % 3;
+        let slot_next = (y + 2 - margin) % 3;
+        fill_grad_row(gray, w, y + 1, &mut grad_rows[slot_next]);
+
         for x in margin..(w - margin) {
             let mut sxx = 0.0f32;
             let mut syy = 0.0f32;
             let mut sxy = 0.0f32;
-            for dy in -1isize..=1 {
-                let row = ((y as isize + dy) as usize) * w;
-                for dx in -1isize..=1 {
-                    let idx = row + (x as isize + dx) as usize;
-                    let ix = gx[idx];
-                    let iy = gy[idx];
+            for slot in [slot_prev, slot_curr, slot_next] {
+                for &(ix, iy) in &grad_rows[slot][(x - 1)..=(x + 1)] {
                     sxx += ix * ix;
                     syy += iy * iy;
                     sxy += ix * iy;
@@ -180,6 +188,7 @@ fn select_shi_tomasi_corners(gray: &[f32], w: usize, h: usize) -> Vec<Corner> {
 
     let min_thresh = (max_response * 0.02).max(20.0);
     let mut corners = Vec::with_capacity(GRID_DIVS * GRID_DIVS * MAX_CORNERS_PER_CELL);
+    let mut cell_candidates: Vec<(usize, usize, f32)> = Vec::new();
 
     for cy in 0..GRID_DIVS {
         let y0 = (cy * h / GRID_DIVS).max(margin);
@@ -191,7 +200,7 @@ fn select_shi_tomasi_corners(gray: &[f32], w: usize, h: usize) -> Vec<Corner> {
                 continue;
             }
             let is_edge_ring = cx == 0 || cx + 1 == GRID_DIVS || cy == 0 || cy + 1 == GRID_DIVS;
-            let mut cell_candidates: Vec<(usize, usize, f32)> = Vec::new();
+            cell_candidates.clear();
             for y in y0..y1 {
                 for x in x0..x1 {
                     let s = min_eig[y * w + x];
@@ -222,7 +231,7 @@ fn select_shi_tomasi_corners(gray: &[f32], w: usize, h: usize) -> Vec<Corner> {
                     .then_with(|| a.1.cmp(&b.1))
                     .then_with(|| a.0.cmp(&b.0))
             });
-            for (x, y, _score) in cell_candidates.into_iter().take(MAX_CORNERS_PER_CELL) {
+            for &(x, y, _score) in cell_candidates.iter().take(MAX_CORNERS_PER_CELL) {
                 corners.push(Corner {
                     x,
                     y,
@@ -240,11 +249,12 @@ fn patch_sad_7x7(
     a: &[f32],
     b: &[f32],
     w: usize,
-    ax: usize,
-    ay: usize,
-    bx: usize,
-    by: usize,
+    a_xy: (usize, usize),
+    b_xy: (usize, usize),
+    max_sad: f32,
 ) -> f32 {
+    let (ax, ay) = a_xy;
+    let (bx, by) = b_xy;
     let mut sad = 0.0f32;
     for dy in -PATCH_RADIUS..=PATCH_RADIUS {
         let a_row = ((ay as isize + dy) as usize) * w;
@@ -253,6 +263,10 @@ fn patch_sad_7x7(
             let av = a[a_row + (ax as isize + dx) as usize];
             let bv = b[b_row + (bx as isize + dx) as usize];
             sad += (av - bv).abs();
+        }
+        // Early-exit pruning per row keeps the inner 7-element loop vectorizable.
+        if sad > max_sad {
+            return sad;
         }
     }
     sad
@@ -295,12 +309,45 @@ fn search_patch(
     let mut best_x = center_dx;
     let mut best_y = center_dy;
     let mut best_dist2 = isize::MAX;
+
+    // Seed best_sad at center_xy first so stationary/small-motion patches prune early.
+    if (min_bx..=(max_bx as usize)).contains(&center_dx)
+        && (min_by..=(max_by as usize)).contains(&center_dy)
+    {
+        let init_sad = patch_sad_7x7(
+            src.data,
+            dst.data,
+            src.w,
+            (sx, sy),
+            (center_dx, center_dy),
+            f32::INFINITY,
+        );
+        if init_sad.is_finite() {
+            best_sad = init_sad;
+            best_x = center_dx;
+            best_y = center_dy;
+            best_dist2 = 0;
+        }
+    }
+
     for by in min_by..=(max_by as usize) {
         let ody = by as isize - center_dy as isize;
         for bx in min_bx..=(max_bx as usize) {
+            if bx == center_dx && by == center_dy && best_dist2 == 0 {
+                continue;
+            }
             let odx = bx as isize - center_dx as isize;
-            let sad = patch_sad_7x7(src.data, dst.data, src.w, sx, sy, bx, by);
             let dist2 = odx * odx + ody * ody;
+            let limit = if best_sad.is_finite() {
+                if dist2 < best_dist2 {
+                    best_sad + 1e-4
+                } else {
+                    best_sad
+                }
+            } else {
+                f32::INFINITY
+            };
+            let sad = patch_sad_7x7(src.data, dst.data, src.w, (sx, sy), (bx, by), limit);
             if sad < best_sad || ((sad - best_sad).abs() <= 1e-4 && dist2 < best_dist2) {
                 best_sad = sad;
                 best_x = bx;
@@ -361,15 +408,15 @@ fn coarse_to_fine_match(
     let (bx, by, c_mid) = search_patch(src, dst, (sx, sy), (seed_x, seed_y), FINE_SEARCH_RADIUS)?;
     let r = PATCH_RADIUS as usize;
     let dx_sub = if bx > r && bx + r + 1 < dst.w {
-        let cl = patch_sad_7x7(src.data, dst.data, src.w, sx, sy, bx - 1, by);
-        let cr = patch_sad_7x7(src.data, dst.data, src.w, sx, sy, bx + 1, by);
+        let cl = patch_sad_7x7(src.data, dst.data, src.w, (sx, sy), (bx - 1, by), f32::INFINITY);
+        let cr = patch_sad_7x7(src.data, dst.data, src.w, (sx, sy), (bx + 1, by), f32::INFINITY);
         subpixel_offset(cl, c_mid, cr)
     } else {
         0.0
     };
     let dy_sub = if by > r && by + r + 1 < dst.h {
-        let cu = patch_sad_7x7(src.data, dst.data, src.w, sx, sy, bx, by - 1);
-        let cd = patch_sad_7x7(src.data, dst.data, src.w, sx, sy, bx, by + 1);
+        let cu = patch_sad_7x7(src.data, dst.data, src.w, (sx, sy), (bx, by - 1), f32::INFINITY);
+        let cd = patch_sad_7x7(src.data, dst.data, src.w, (sx, sy), (bx, by + 1), f32::INFINITY);
         subpixel_offset(cu, c_mid, cd)
     } else {
         0.0
