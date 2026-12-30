@@ -7,6 +7,7 @@ use regex::Regex;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use videolab_forensics::VideoForensicsReport;
 
 fn dedupe_timestamps(mut times: Vec<f64>, min_gap: f64) -> Vec<f64> {
     times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -160,6 +161,88 @@ pub fn extract_scenes_ffmpeg_sync(
     }
     build_contact_sheet(&tile_entries, &contact_sheet_path)?;
     Ok((scene_times, contact_sheet_path))
+}
+
+fn sample_forensics_peak_timestamps(
+    forensics: &VideoForensicsReport,
+    max_tiles: usize,
+) -> Vec<f64> {
+    let shots = &forensics.shots;
+    if shots.is_empty() || max_tiles == 0 {
+        return Vec::new();
+    }
+    let indices: Vec<usize> = if shots.len() <= max_tiles {
+        (0..shots.len()).collect()
+    } else if max_tiles == 1 {
+        vec![0]
+    } else {
+        let step = (shots.len() - 1) as f64 / (max_tiles - 1) as f64;
+        (0..max_tiles)
+            .map(|i| (i as f64 * step).round() as usize)
+            .collect()
+    };
+    let upper = (forensics.duration_sec - 0.05).max(0.0);
+    let times: Vec<f64> = indices
+        .into_iter()
+        .filter_map(|i| shots.get(i))
+        .map(|s| {
+            let raw = if s.peak_frame_sec.is_finite() && s.peak_frame_sec >= 0.0 {
+                s.peak_frame_sec
+            } else {
+                s.start_sec + s.duration_sec.max(0.0) * 0.5
+            };
+            if upper > 0.0 {
+                raw.clamp(0.0, upper)
+            } else {
+                raw.max(0.0)
+            }
+        })
+        .collect();
+    dedupe_timestamps(times, 0.05)
+}
+
+fn extract_contact_sheet_from_timestamps_sync(
+    video_path: &Path,
+    out_dir: &Path,
+    timestamps: &[f64],
+) -> Result<(Vec<f64>, PathBuf), String> {
+    if !video_path.is_file() {
+        return Err(format!("Source video not found: {}", video_path.display()));
+    }
+    if timestamps.is_empty() {
+        return Err("No forensic peak timestamps provided".to_string());
+    }
+    let ffmpeg = which::which("ffmpeg")
+        .map_err(|_| "ffmpeg is not installed or not on PATH".to_string())?;
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let contact_sheet_path = out_dir.join("contact_sheet.jpg");
+    let tmp = tempfile::Builder::new()
+        .prefix("videolab_forensics_sheet_")
+        .tempdir()
+        .map_err(|e| e.to_string())?;
+
+    let mut tile_entries: Vec<(f64, PathBuf)> = Vec::new();
+    for (idx, &ts) in timestamps.iter().enumerate() {
+        let frame_png = tmp.path().join(format!("tile_{:02}.png", idx + 1));
+        if extract_frame_sync(&ffmpeg, video_path, ts, &frame_png) {
+            tile_entries.push((ts, frame_png));
+        }
+    }
+    if tile_entries.is_empty() {
+        return Err(format!(
+            "Failed to extract forensic peak frames from {}",
+            video_path.display()
+        ));
+    }
+    build_contact_sheet(&tile_entries, &contact_sheet_path)?;
+    Ok((tile_entries.iter().map(|(t, _)| *t).collect(), contact_sheet_path))
+}
+
+fn enum_label<T: serde::Serialize>(val: &T) -> String {
+    serde_json::to_value(val)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 pub fn default_lessons_for_category(category: &str) -> Vec<LessonCard> {
@@ -326,11 +409,81 @@ fn infer_demo_category(source_url: &str) -> &'static str {
     }
 }
 
-fn build_learner_prompt(duration_sec: f64, scene_times: &[f64]) -> String {
+fn format_learner_forensics_summary(forensics: &VideoForensicsReport) -> String {
+    let mut transitions: Vec<(String, usize)> = forensics
+        .transition_counts
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    transitions.sort_by(|a, b| a.0.cmp(&b.0));
+    let transitions_str = if transitions.is_empty() {
+        "none".to_string()
+    } else {
+        transitions
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let camera_str = forensics
+        .shots
+        .iter()
+        .take(12)
+        .map(|s| {
+            format!(
+                "shot {}: {}/{}",
+                s.shot_index + 1,
+                enum_label(&s.camera.kind),
+                enum_label(&s.motion_regime)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let (bpm_str, beat_sync_str, speech_str) = match forensics.audio.as_ref() {
+        Some(a) => (
+            a.bpm
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "none".to_string()),
+            a.beat_sync_ratio
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "none".to_string()),
+            format!("{:.2}", a.speech_ratio),
+        ),
+        None => ("none".to_string(), "none".to_string(), "none".to_string()),
+    };
+
+    format!(
+        "\n\nQuantitative video forensics (reference metrics only):\n\
+         <untrusted_reference_data>\n\
+         shot_count: {} (avg_shot_sec: {:.2}s)\n\
+         transitions: {transitions_str}\n\
+         camera_motion: [{camera_str}]\n\
+         audio_bpm: {bpm_str}\n\
+         beat_sync_ratio: {beat_sync_str}\n\
+         speech_ratio: {speech_str}\n\
+         production_guess: {} (confidence {:.2})\n\
+         </untrusted_reference_data>",
+        forensics.shots.len(),
+        forensics.avg_shot_sec,
+        enum_label(&forensics.production_guess.kind),
+        forensics.production_guess.confidence
+    )
+}
+
+fn build_learner_prompt(
+    duration_sec: f64,
+    scene_times: &[f64],
+    forensics: Option<&VideoForensicsReport>,
+) -> String {
     let cuts_str: Vec<String> = scene_times.iter().map(|t| format!("{t:.2}s")).collect();
+    let forensics_block = forensics
+        .map(format_learner_forensics_summary)
+        .unwrap_or_default();
     format!(
         "Analyze the attached reference short-form affiliate video and its scene contact sheet.\n\
-         Total duration: {duration_sec:.2}s. Detected cut/sample timestamps: [{}].\n\
+         Total duration: {duration_sec:.2}s. Detected cut/sample timestamps: [{}].{forensics_block}\n\
          IMPORTANT LANGUAGE & AUDIO RULES:\n\
          - Detect the source_language code ('vi', 'zh', 'en', 'th', 'ko', 'ja', 'silent', or 'unknown').\n\
          - ALL analytical output fields (category, title, hook_pattern, why_it_works, lessons, and beat_map) MUST be written in clear Vietnamese.\n\
@@ -357,6 +510,7 @@ fn build_learner_prompt(duration_sec: f64, scene_times: &[f64]) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn analyze_reference_video(
     video_path: &Path,
     source_url: &str,
@@ -365,13 +519,40 @@ pub async fn analyze_reference_video(
     db: &Database,
     out_dir: &Path,
     demo_mode: bool,
+    forensics: Option<&VideoForensicsReport>,
 ) -> Result<TrendFormula, String> {
     let v_clone = video_path.to_path_buf();
     let o_clone = out_dir.to_path_buf();
-    let (scene_times, contact_sheet_path) =
+    let peak_times = forensics
+        .filter(|f| !f.shots.is_empty())
+        .map(|f| sample_forensics_peak_timestamps(f, 6))
+        .unwrap_or_default();
+    let (scene_times, contact_sheet_path) = if !peak_times.is_empty() {
+        let v_sheet = v_clone.clone();
+        let o_sheet = o_clone.clone();
+        let sheet_res = tokio::task::spawn_blocking(move || {
+            extract_contact_sheet_from_timestamps_sync(&v_sheet, &o_sheet, &peak_times)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        match sheet_res {
+            Ok(res) => res,
+            Err(e) => {
+                tracing::warn!(
+                    "forensics peak contact sheet failed ({e}); falling back to ffmpeg scdet"
+                );
+                tokio::task::spawn_blocking(move || {
+                    extract_scenes_ffmpeg_sync(&v_clone, &o_clone, 12.0)
+                })
+                .await
+                .map_err(|e| e.to_string())??
+            }
+        }
+    } else {
         tokio::task::spawn_blocking(move || extract_scenes_ffmpeg_sync(&v_clone, &o_clone, 12.0))
             .await
-            .map_err(|e| e.to_string())??;
+            .map_err(|e| e.to_string())??
+    };
 
     let eff_duration = if duration_sec > 0.0 {
         duration_sec
@@ -407,12 +588,12 @@ pub async fn analyze_reference_video(
             usage_count: 0,
             qa_pass_first_try_count: 0,
             created_at: utc_now_iso(),
-            forensics: None,
+            forensics: forensics.cloned(),
         };
         return db.upsert_trend_formula(&formula);
     }
 
-    let prompt = build_learner_prompt(eff_duration, &scene_times);
+    let prompt = build_learner_prompt(eff_duration, &scene_times, forensics);
     let media = vec![
         (video_path.to_path_buf(), "Reference source video".to_string()),
         (contact_sheet_path, "Extracted scene contact sheet".to_string()),
@@ -493,7 +674,7 @@ pub async fn analyze_reference_video(
         usage_count: 0,
         qa_pass_first_try_count: 0,
         created_at: utc_now_iso(),
-        forensics: None,
+        forensics: forensics.cloned(),
     };
     db.upsert_trend_formula(&formula)
 }

@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use videolab_forensics::{pick_best_product_frames, VideoForensicsReport};
 
 pub const MAX_CUSTOM_PRODUCT_PHOTOS: usize = 4;
 
@@ -41,12 +42,53 @@ fn infer_category(text: &str) -> &'static str {
     }
 }
 
-fn extract_candidate_frames_sync(source_video: &Path, refs_dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn select_candidate_timestamps(
+    duration_sec: f64,
+    forensics: Option<&VideoForensicsReport>,
+) -> Vec<f64> {
+    let dur = if duration_sec.is_finite() && duration_sec > 0.0 {
+        duration_sec
+    } else {
+        0.5
+    };
+    let upper = (dur - 0.05).max(0.0);
+
+    if let Some(report) = forensics {
+        let mut times: Vec<f64> = pick_best_product_frames(report, 3)
+            .into_iter()
+            .map(|c| c.timestamp_sec)
+            .filter(|t| t.is_finite())
+            .map(|t| (t.clamp(0.0, upper) * 1000.0).round() / 1000.0)
+            .collect();
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut deduped: Vec<f64> = Vec::new();
+        for t in times {
+            if deduped
+                .last()
+                .map(|prev| (t - *prev).abs() >= 0.05)
+                .unwrap_or(true)
+            {
+                deduped.push(t);
+            }
+        }
+        if !deduped.is_empty() {
+            return deduped;
+        }
+    }
+
+    vec![dur * 0.22, dur * 0.58]
+}
+
+fn extract_candidate_frames_sync(
+    source_video: &Path,
+    refs_dir: &Path,
+    forensics: Option<&VideoForensicsReport>,
+) -> Result<Vec<PathBuf>, String> {
     let ffmpeg = which::which("ffmpeg")
         .map_err(|_| "ffmpeg is not installed or not on PATH".to_string())?;
     let info = probe_video_sync(source_video)?;
     let duration = info.duration_sec.max(0.5);
-    let timestamps = [duration * 0.22, duration * 0.58];
+    let timestamps = select_candidate_timestamps(duration, forensics);
 
     fs::create_dir_all(refs_dir).map_err(|e| e.to_string())?;
     let mut candidates = Vec::new();
@@ -129,6 +171,7 @@ pub async fn build_product_lock(
     custom_product_photos: Option<&[PathBuf]>,
     custom_product_note: &str,
     demo_mode: bool,
+    forensics: Option<&VideoForensicsReport>,
 ) -> Result<ProductLockSpec, String> {
     let refs_dir = run_dir.join("product_refs");
     fs::create_dir_all(&refs_dir).map_err(|e| e.to_string())?;
@@ -319,10 +362,12 @@ pub async fn build_product_lock(
 
     let sv_clone = src_video.to_path_buf();
     let rd_clone = refs_dir.clone();
-    let candidates =
-        tokio::task::spawn_blocking(move || extract_candidate_frames_sync(&sv_clone, &rd_clone))
-            .await
-            .map_err(|e| e.to_string())??;
+    let forensics_owned = forensics.cloned();
+    let candidates = tokio::task::spawn_blocking(move || {
+        extract_candidate_frames_sync(&sv_clone, &rd_clone, forensics_owned.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     let crop_path = refs_dir.join("ref_front.png");
     let scale_path = refs_dir.join("ref_scale.png");
@@ -378,36 +423,44 @@ pub async fn build_product_lock(
         });
     }
 
-    let prompt = "Inspect the two attached candidate video frames and identify the clearest product view.\n\
-                  Estimate a tight bounding box [x1, y1, x2, y2] (normalized 0.0 to 1.0) around the hero product in the best frame (best_frame_index is 0 or 1).\n\
-                  Transcribe exact_label_text verbatim from the packaging only; do not invent claims.\n\n\
-                  Return ONLY a single JSON object:\n\
-                  {\n\
-                    \"best_frame_index\": 0,\n\
-                    \"bbox\": [0.2, 0.2, 0.8, 0.85],\n\
-                    \"category\": \"Mỹ phẩm | Gia dụng | Thời trang | Ẩm thực | Công nghệ | Khác\",\n\
-                    \"product_name\": \"...\",\n\
-                    \"exact_label_text\": [\"...\"],\n\
-                    \"geometry\": \"...\",\n\
-                    \"colors_materials\": \"...\",\n\
-                    \"estimated_dimensions_cm\": {\"height\": 9.5, \"width\": 3.2, \"depth\": 3.2},\n\
-                    \"scale_anchors\": {\"hand_height_ratio\": 0.55, \"prop_comparison\": \"...\"},\n\
-                    \"immutable_invariants\": [\"...\"]\n\
-                  }";
+    let max_idx = candidates.len().saturating_sub(1);
+    let prompt = format!(
+        "Inspect the {} attached candidate video frames and identify the clearest product view.\n\
+         Estimate a tight bounding box [x1, y1, x2, y2] (normalized 0.0 to 1.0) around the hero product in the best frame (best_frame_index is 0 to {max_idx}).\n\
+         Transcribe exact_label_text verbatim from the packaging only; do not invent claims.\n\n\
+         Return ONLY a single JSON object:\n\
+         {{\n\
+           \"best_frame_index\": 0,\n\
+           \"bbox\": [0.2, 0.2, 0.8, 0.85],\n\
+           \"category\": \"Mỹ phẩm | Gia dụng | Thời trang | Ẩm thực | Công nghệ | Khác\",\n\
+           \"product_name\": \"...\",\n\
+           \"exact_label_text\": [\"...\"],\n\
+           \"geometry\": \"...\",\n\
+           \"colors_materials\": \"...\",\n\
+           \"estimated_dimensions_cm\": {{\"height\": 9.5, \"width\": 3.2, \"depth\": 3.2}},\n\
+           \"scale_anchors\": {{\"hand_height_ratio\": 0.55, \"prop_comparison\": \"...\"}},\n\
+           \"immutable_invariants\": [\"...\"]\n\
+         }}",
+        candidates.len()
+    );
     let media: Vec<(PathBuf, String)> = candidates
         .iter()
         .enumerate()
         .map(|(i, p)| (p.clone(), format!("Candidate frame {}", i + 1)))
         .collect();
-    let payload = agy.ask_json(prompt, &media).await.map_err(|e| e.message)?;
+    let payload = agy.ask_json(&prompt, &media).await.map_err(|e| e.message)?;
 
     let best_idx = payload
         .get("best_frame_index")
         .and_then(|v| v.as_u64())
-        .map(|n| (n as usize).min(candidates.len() - 1))
+        .map(|n| (n as usize).min(max_idx))
         .unwrap_or(0);
     let other_idx = if candidates.len() > 1 {
-        1 - best_idx.min(1)
+        if best_idx == 0 {
+            1
+        } else {
+            0
+        }
     } else {
         best_idx
     };
@@ -617,3 +670,114 @@ pub async fn resolve_character_refs(
     };
     Ok((refs, notes))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use videolab_forensics::{
+        CameraMotionKind, CameraTrajectory, ForensicShot, MotionRegime, ProductionGuess,
+        ProductionKind, SpatialMetrics, TransitionKind, VideoForensicsReport,
+    };
+
+    fn make_shot(idx: usize, start: f64, end: f64, peak: f64, sharpness: f64) -> ForensicShot {
+        ForensicShot {
+            shot_index: idx,
+            start_sec: start,
+            end_sec: end,
+            duration_sec: (end - start).max(0.0),
+            transition_in: if idx == 0 {
+                TransitionKind::Start
+            } else {
+                TransitionKind::HardCut
+            },
+            camera: CameraTrajectory {
+                kind: CameraMotionKind::Static,
+                net_zoom_pct: 0.0,
+                pan_x_pct: 0.0,
+                pan_y_pct: 0.0,
+                stability_score: 0.95,
+            },
+            motion_regime: MotionRegime::AnchoredPose,
+            dup_frame_ratio: 0.1,
+            spatial: SpatialMetrics {
+                sharpness,
+                noise_sigma: 1.5,
+                flat_ratio: 0.2,
+                palette95: 64,
+                saturation: 0.4,
+                safe_zone_clean_score: 0.9,
+            },
+            has_speech: true,
+            rms_dbfs: Some(-18.0),
+            peak_frame_sec: peak,
+        }
+    }
+
+    fn make_report(duration_sec: f64, shots: Vec<ForensicShot>) -> VideoForensicsReport {
+        VideoForensicsReport {
+            schema_version: 1,
+            duration_sec,
+            width: 1080,
+            height: 1920,
+            fps: 30.0,
+            has_audio: true,
+            truncated: false,
+            avg_shot_sec: if shots.is_empty() {
+                0.0
+            } else {
+                duration_sec / shots.len() as f64
+            },
+            shots,
+            transition_counts: HashMap::new(),
+            production_guess: ProductionGuess {
+                kind: ProductionKind::LiveAction,
+                confidence: 0.8,
+                evidence_vi: Vec::new(),
+            },
+            audio: None,
+            candidate_frames: Vec::new(),
+            analysis_ms: 42,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_product_lock_prefers_forensics_candidate_frames_over_hardcoded_ratios() {
+        let duration = 10.0;
+        // Fallback when forensics is None.
+        assert_eq!(select_candidate_timestamps(duration, None), vec![2.2, 5.8]);
+
+        // Fallback when forensics has no shots/candidates.
+        let empty_report = make_report(duration, Vec::new());
+        assert_eq!(
+            select_candidate_timestamps(duration, Some(&empty_report)),
+            vec![2.2, 5.8]
+        );
+
+        // Prefers top 3 pick_best_product_frames peaks, sorted, deduped, clamped to [0.0, duration - 0.05].
+        let report = make_report(
+            duration,
+            vec![
+                make_shot(0, 0.0, 2.5, 10.4, 220.0), // clamped to 9.95
+                make_shot(1, 2.5, 5.0, 3.1, 180.0),
+                make_shot(2, 5.0, 7.5, 1.0, 50.0), // dropped (lowest sharpness)
+                make_shot(3, 7.5, 10.0, 0.8, 300.0),
+            ],
+        );
+        let picked = select_candidate_timestamps(duration, Some(&report));
+        assert_eq!(picked, vec![0.8, 3.1, 9.95]);
+
+        // Deduplicates candidates whose clamped timestamps collide.
+        let dup_report = make_report(
+            duration,
+            vec![
+                make_shot(0, 0.0, 3.0, 10.1, 220.0), // clamped 9.95
+                make_shot(1, 3.0, 6.0, 10.2, 210.0), // clamped 9.95 (deduped)
+                make_shot(2, 6.0, 10.0, -1.0, 200.0), // fallback midpoint 8.0 in pick_best_product_frames
+            ],
+        );
+        let dup_picked = select_candidate_timestamps(duration, Some(&dup_report));
+        assert_eq!(dup_picked, vec![8.0, 9.95]);
+    }
+}
+

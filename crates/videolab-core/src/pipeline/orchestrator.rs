@@ -15,10 +15,45 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
+use videolab_forensics::{
+    analyze_video, compare_remake, measure_clip_rms_dbfs_sync, CompareContext, ForensicShot,
+    PlannedShotRef, ReferenceTarget, RemakeComparisonReport, VideoForensicsReport,
+};
 
 pub const MAX_STAGE1_RETRIES: usize = 2;
 pub const MAX_EVENT_HISTORY: usize = 200;
 pub const TRACK_A_TIMEOUT_SEC: u64 = 120;
+pub const FORENSICS_TIMEOUT_SEC: u64 = 25;
+
+fn build_known_boundaries(clip_durations: &[f64]) -> Vec<(f64, f64)> {
+    let mut cursor = 0.0;
+    let mut bounds = Vec::with_capacity(clip_durations.len());
+    for &dur in clip_durations {
+        let safe_dur = if dur.is_finite() && dur > 0.0 { dur } else { 0.0 };
+        let start = cursor;
+        cursor += safe_dur;
+        bounds.push((start, cursor));
+    }
+    bounds
+}
+
+fn is_skipped_ingest(run: &RunRecord) -> bool {
+    !run.custom_product_photos.is_empty()
+        && run.source_url.trim().is_empty()
+        && run
+            .source_video_path
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+}
+
+fn forensic_hint_for_shot(
+    forensics: Option<&VideoForensicsReport>,
+    shot_index: usize,
+) -> Option<&ForensicShot> {
+    forensics.and_then(|f| f.shots.get(shot_index))
+}
 
 pub fn is_terminal_status(status: &str) -> bool {
     matches!(
@@ -548,6 +583,14 @@ impl PipelineOrchestrator {
             )?;
         }
 
+        // Dual-Track: analyze source forensics once, then share with learner, product_lock, script_planner, and motion prompt compiler
+        let mut source_forensics = run.source_forensics.clone();
+        if source_forensics.is_none() {
+            if let Some(ref src_path) = source_video_path {
+                source_forensics = self.compute_and_store_source_forensics(run_id, src_path).await;
+            }
+        }
+
         // Dual-Track: Track A (learner) || Track B1 (product_lock)
         let existing_learned = match run.learned_formula_id.as_deref() {
             Some(fid) if !run.lessons.is_empty() => self.db.get_trend_formula(fid)?,
@@ -559,6 +602,7 @@ impl PipelineOrchestrator {
             let rid_a = run_id.to_string();
             let url_a = run.source_url.trim().to_string();
             let learn_dir = run_dir.join("learn");
+            let src_forensics_a = source_forensics.clone();
             Some(tokio::spawn(async move {
                 match learner::analyze_reference_video(
                     &src_vid,
@@ -568,6 +612,7 @@ impl PipelineOrchestrator {
                     &orch_a.db,
                     &learn_dir,
                     demo_mode,
+                    src_forensics_a.as_ref(),
                 )
                 .await
                 {
@@ -651,6 +696,7 @@ impl PipelineOrchestrator {
                 },
                 &run.custom_product_note,
                 demo_mode,
+                source_forensics.as_ref(),
             )
             .await?;
 
@@ -756,6 +802,7 @@ impl PipelineOrchestrator {
                 user_note,
                 !custom_photo_paths.is_empty(),
                 demo_mode,
+                source_forensics.as_ref(),
             )
             .await?;
 
@@ -863,6 +910,7 @@ impl PipelineOrchestrator {
                 &run.character_mode,
                 &voice_preset,
                 false,
+                forensic_hint_for_shot(source_forensics.as_ref(), shot.shot_index),
             );
 
             self.db.update_shot(
@@ -1199,6 +1247,7 @@ impl PipelineOrchestrator {
                     &run.character_mode,
                     &voice_preset,
                     false,
+                    forensic_hint_for_shot(run.source_forensics.as_ref(), shot.shot_index),
                 )
             } else {
                 shot.motion_prompt_en.clone()
@@ -1323,6 +1372,31 @@ impl PipelineOrchestrator {
             serde_json::json!({}),
         )?;
 
+        let pinned_formula = match run.pinned_formula_id.as_deref() {
+            Some(fid) if !fid.is_empty() => self.db.get_trend_formula(fid).ok().flatten(),
+            _ => None,
+        };
+        let skipped_ingest = is_skipped_ingest(&run);
+        let assembled_shots = self.db.get_shots(run_id)?;
+        let assembled_clip_paths: Vec<PathBuf> = assembled_shots
+            .iter()
+            .filter_map(|s| s.clip_path.as_deref().map(PathBuf::from))
+            .collect();
+        let comparison = self
+            .compute_and_store_output_forensics(
+                run_id,
+                &final_mp4,
+                &assembled_clip_paths,
+                &asm_info.clip_durations,
+                &assembled_shots,
+                run.source_forensics.as_ref(),
+                pinned_formula.as_ref(),
+                &voice_preset,
+                asm_info.bgm_applied,
+                skipped_ingest,
+            )
+            .await;
+
         let srt_text = fs::read_to_string(&final_srt).unwrap_or_default();
         let mut qa2 = qa_auditor::audit_video_stage2(
             &final_mp4,
@@ -1330,6 +1404,7 @@ impl PipelineOrchestrator {
             &prod_lock,
             &self.agy,
             demo_mode,
+            comparison.as_ref(),
         )
         .await?;
 
@@ -1377,16 +1452,37 @@ impl PipelineOrchestrator {
             )
             .await?;
 
-            self.assemble_current_shots(
-                run_id,
-                &final_mp4,
-                &final_srt,
-                &final_ass,
-                bgm_path.as_deref(),
-                bgm_volume,
-                burn_subtitles,
-            )
-            .await?;
+            let retry_asm_info = self
+                .assemble_current_shots(
+                    run_id,
+                    &final_mp4,
+                    &final_srt,
+                    &final_ass,
+                    bgm_path.as_deref(),
+                    bgm_volume,
+                    burn_subtitles,
+                )
+                .await?;
+
+            let retry_shots = self.db.get_shots(run_id)?;
+            let retry_clip_paths: Vec<PathBuf> = retry_shots
+                .iter()
+                .filter_map(|s| s.clip_path.as_deref().map(PathBuf::from))
+                .collect();
+            let retry_comparison = self
+                .compute_and_store_output_forensics(
+                    run_id,
+                    &final_mp4,
+                    &retry_clip_paths,
+                    &retry_asm_info.clip_durations,
+                    &retry_shots,
+                    run.source_forensics.as_ref(),
+                    pinned_formula.as_ref(),
+                    &voice_preset,
+                    retry_asm_info.bgm_applied,
+                    skipped_ingest,
+                )
+                .await;
 
             let new_srt_text = fs::read_to_string(&final_srt).unwrap_or_default();
             qa2 = qa_auditor::audit_video_stage2(
@@ -1395,6 +1491,7 @@ impl PipelineOrchestrator {
                 &prod_lock,
                 &self.agy,
                 demo_mode,
+                retry_comparison.as_ref(),
             )
             .await?;
         }
@@ -1486,6 +1583,7 @@ impl PipelineOrchestrator {
                     &run.character_mode,
                     voice_preset,
                     false,
+                    forensic_hint_for_shot(run.source_forensics.as_ref(), idx),
                 );
 
                 let mut new_clip_path = shot.clip_path.clone();
@@ -1636,6 +1734,7 @@ impl PipelineOrchestrator {
                         &run.character_mode,
                         voice_preset,
                         false,
+                        forensic_hint_for_shot(run.source_forensics.as_ref(), idx),
                     )
                 } else {
                     shot.motion_prompt_en.clone()
@@ -1691,6 +1790,7 @@ impl PipelineOrchestrator {
                     &run.character_mode,
                     voice_preset,
                     true,
+                    None,
                 );
                 let dur_arg = if run.video_model == "veo-lite" {
                     None
@@ -1957,6 +2057,7 @@ impl PipelineOrchestrator {
             &run.character_mode,
             &voice_preset,
             false,
+            forensic_hint_for_shot(run.source_forensics.as_ref(), shot_index),
         );
 
         let frame_out = run_dir.join("frames").join(format!("shot_{shot_index:02}.png"));
@@ -2084,7 +2185,8 @@ impl PipelineOrchestrator {
             let s_srt = staged_srt.clone();
             let s_ass = staged_ass.clone();
             let bgm_c = bgm_path.clone();
-            tokio::task::spawn_blocking(move || {
+            let asm_clips_for_forensics = asm_clips.clone();
+            let asm_info = tokio::task::spawn_blocking(move || {
                 assembler::assemble_final_video_sync(
                     &asm_clips,
                     &asm_scripts,
@@ -2099,6 +2201,38 @@ impl PipelineOrchestrator {
             .await
             .map_err(|e| e.to_string())??;
 
+            let rebuilt_shots: Vec<crate::models::ShotSpec> = shots
+                .iter()
+                .map(|s| {
+                    if s.shot_index == shot_index {
+                        let mut updated = s.clone();
+                        updated.script_vi = new_script.clone();
+                        updated.duration_sec = target_dur as f64;
+                        updated
+                    } else {
+                        s.clone()
+                    }
+                })
+                .collect();
+            let pinned_formula = match run.pinned_formula_id.as_deref() {
+                Some(fid) if !fid.is_empty() => self.db.get_trend_formula(fid).ok().flatten(),
+                _ => None,
+            };
+            let comparison = self
+                .compute_and_store_output_forensics(
+                    run_id,
+                    &staged_mp4,
+                    &asm_clips_for_forensics,
+                    &asm_info.clip_durations,
+                    &rebuilt_shots,
+                    run.source_forensics.as_ref(),
+                    pinned_formula.as_ref(),
+                    &voice_preset,
+                    asm_info.bgm_applied,
+                    is_skipped_ingest(&run),
+                )
+                .await;
+
             let srt_text = fs::read_to_string(&staged_srt).unwrap_or_default();
             let qa2 = qa_auditor::audit_video_stage2(
                 &staged_mp4,
@@ -2106,6 +2240,7 @@ impl PipelineOrchestrator {
                 &prod_lock,
                 &self.agy,
                 demo_mode,
+                comparison.as_ref(),
             )
             .await?;
 
@@ -2262,6 +2397,210 @@ impl PipelineOrchestrator {
         Ok(self.db.get_run(run_id)?.unwrap_or(run))
     }
 
+    async fn compute_and_store_source_forensics(
+        &self,
+        run_id: &str,
+        source_video_path: &Path,
+    ) -> Option<VideoForensicsReport> {
+        let sp = source_video_path.to_path_buf();
+        let analyzed = tokio::time::timeout(
+            Duration::from_secs(FORENSICS_TIMEOUT_SEC),
+            tokio::task::spawn_blocking(move || analyze_video(&sp, None)),
+        )
+        .await;
+
+        let report = match analyzed {
+            Ok(Ok(Ok(report))) => report,
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(run_id, "source_forensics analyze_video failed: {e}");
+                return None;
+            }
+            Ok(Err(join_err)) => {
+                tracing::warn!(run_id, "source_forensics task failed: {join_err}");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    run_id,
+                    "source_forensics timed out after {FORENSICS_TIMEOUT_SEC}s"
+                );
+                return None;
+            }
+        };
+
+        if let Err(e) = self.db.update_run(
+            run_id,
+            RunPatch {
+                source_forensics: Some(Some(report.clone())),
+                ..Default::default()
+            },
+        ) {
+            tracing::warn!(run_id, "failed persisting source_forensics: {e}");
+        }
+
+        self.emit(
+            run_id,
+            "source_forensics_ready",
+            &format!(
+                "Đã phân tích kỹ thuật video mẫu ({} cảnh, TB {:.1}s/cảnh).",
+                report.shots.len(),
+                report.avg_shot_sec
+            ),
+            Some(2),
+            Some("running"),
+            serde_json::json!({
+                "shot_count": report.shots.len(),
+                "avg_shot_sec": report.avg_shot_sec,
+                "has_audio": report.has_audio,
+                "analysis_ms": report.analysis_ms,
+            }),
+        );
+        Some(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn compute_and_store_output_forensics(
+        &self,
+        run_id: &str,
+        final_mp4: &Path,
+        clip_paths: &[PathBuf],
+        clip_durations: &[f64],
+        shots: &[crate::models::ShotSpec],
+        source_forensics: Option<&VideoForensicsReport>,
+        pinned_formula: Option<&crate::models::TrendFormula>,
+        voice_preset: &str,
+        bgm_enabled: bool,
+        skipped_ingest: bool,
+    ) -> Option<RemakeComparisonReport> {
+        let known_boundaries = build_known_boundaries(clip_durations);
+        let mp4_clone = final_mp4.to_path_buf();
+        let analyzed = tokio::time::timeout(
+            Duration::from_secs(FORENSICS_TIMEOUT_SEC),
+            tokio::task::spawn_blocking(move || analyze_video(&mp4_clone, Some(&known_boundaries))),
+        )
+        .await;
+
+        let output_report = match analyzed {
+            Ok(Ok(Ok(report))) => report,
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(run_id, "output_forensics analyze_video failed: {e}");
+                return None;
+            }
+            Ok(Err(join_err)) => {
+                tracing::warn!(run_id, "output_forensics task failed: {join_err}");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    run_id,
+                    "output_forensics timed out after {FORENSICS_TIMEOUT_SEC}s"
+                );
+                return None;
+            }
+        };
+
+        let raw_clip_rms_dbfs: Vec<Option<f64>> = if bgm_enabled {
+            let clips_clone = clip_paths.to_vec();
+            let rms_res = tokio::time::timeout(
+                Duration::from_secs(FORENSICS_TIMEOUT_SEC),
+                tokio::task::spawn_blocking(move || {
+                    clips_clone
+                        .iter()
+                        .map(|p| match measure_clip_rms_dbfs_sync(p, Duration::from_secs(10)) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                tracing::warn!(
+                                    path = %p.display(),
+                                    "measure_clip_rms_dbfs_sync failed: {e}"
+                                );
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .await;
+            match rms_res {
+                Ok(Ok(values)) => values,
+                Ok(Err(join_err)) => {
+                    tracing::warn!(run_id, "raw clip RMS task failed: {join_err}");
+                    vec![None; clip_paths.len()]
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        run_id,
+                        "raw clip RMS measurement timed out after {FORENSICS_TIMEOUT_SEC}s"
+                    );
+                    vec![None; clip_paths.len()]
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        let planned_shots: Vec<PlannedShotRef> = shots
+            .iter()
+            .map(|s| PlannedShotRef {
+                shot_index: s.shot_index,
+                duration_sec: s.duration_sec,
+                camera_angle: s.camera_angle.clone(),
+                has_script: !s.script_vi.trim().is_empty(),
+            })
+            .collect();
+        let target = if !skipped_ingest {
+            if let Some(src) = source_forensics {
+                ReferenceTarget::SourceVideo(src)
+            } else if let Some(pf) = pinned_formula.and_then(|f| f.forensics.as_ref()) {
+                ReferenceTarget::PinnedFormula(pf)
+            } else {
+                ReferenceTarget::PlannedShots(&planned_shots)
+            }
+        } else if let Some(pf) = pinned_formula.and_then(|f| f.forensics.as_ref()) {
+            ReferenceTarget::PinnedFormula(pf)
+        } else {
+            ReferenceTarget::PlannedShots(&planned_shots)
+        };
+
+        let ctx = CompareContext {
+            planned_shots: &planned_shots,
+            voice_preset,
+            bgm_enabled,
+            raw_clip_rms_dbfs: &raw_clip_rms_dbfs,
+        };
+        let comparison = compare_remake(target, &output_report, &ctx);
+
+        if let Err(e) = self.db.update_run(
+            run_id,
+            RunPatch {
+                output_forensics: Some(Some(output_report.clone())),
+                forensics_comparison: Some(Some(comparison.clone())),
+                ..Default::default()
+            },
+        ) {
+            tracing::warn!(run_id, "failed persisting output_forensics: {e}");
+        }
+
+        self.emit(
+            run_id,
+            "output_forensics_ready",
+            &format!(
+                "Đã đối chiếu kỹ thuật video đầu ra ({}/100, {} cảnh).",
+                comparison.overall_match_score,
+                output_report.shots.len()
+            ),
+            Some(4),
+            Some("running"),
+            serde_json::json!({
+                "overall_match_score": comparison.overall_match_score,
+                "compared_against": comparison.compared_against,
+                "shot_count": output_report.shots.len(),
+                "anomaly_count": comparison.anomalies.len(),
+                "analysis_ms": output_report.analysis_ms,
+            }),
+        );
+        Some(comparison)
+    }
+
     fn format_gflow_err(&self, err: &crate::pipeline::gflow_runner::GflowError) -> String {
         if err.signed_out {
             "Phiên đăng nhập Google Flow đã hết hạn. Vui lòng mở mục 'Kết nối & Tín dụng' để đăng nhập lại Google Flow, sau đó bấm Tiếp tục (không mất các frame đã tạo)."
@@ -2310,5 +2649,149 @@ mod tests {
         // Demo mode simulates 1 Stage-1 QA self-heal on Shot 2 -> teaches 1 QaFixRule!
         let rules = db.list_qa_rules(Some("Mỹ phẩm"), true, 10).unwrap();
         assert_eq!(rules.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_demo_e2e_populates_dual_end_forensics_without_blocking_qa2() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = load_config(Some(tmp.path()));
+        let state = crate::server::build_app_state(cfg).unwrap();
+        let app = crate::server::create_router(state.clone());
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"source_url":"https://www.tiktok.com/@shop/video/11223344","run_mode":"demo"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let cr_bytes = create_resp.into_body().collect().await.unwrap().to_bytes();
+        let cr_json: serde_json::Value = serde_json::from_slice(&cr_bytes).unwrap();
+        let run_id = cr_json["id"].as_str().unwrap().to_string();
+
+        for _ in 0..300 {
+            let r = state.db.get_run(&run_id).unwrap().unwrap();
+            if r.status == "completed" {
+                break;
+            }
+            assert_ne!(r.status, "failed", "Demo run failed: {:?}", r.error);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/runs/{run_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail_resp.status(), StatusCode::OK);
+        let detail_bytes = detail_resp.into_body().collect().await.unwrap().to_bytes();
+        let detail: serde_json::Value = serde_json::from_slice(&detail_bytes).unwrap();
+
+        assert_eq!(detail["status"], serde_json::json!("completed"));
+        assert_eq!(detail["qa2_result"]["hard_blocked"], serde_json::json!(false));
+        assert_eq!(
+            detail["qa2_result"]["has_soft_warnings"],
+            serde_json::json!(false)
+        );
+        assert!(detail["source_forensics"].is_object());
+        assert!(
+            detail["source_forensics"]["shots"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false),
+            "source_forensics.shots must be non-empty"
+        );
+        assert!(detail["output_forensics"].is_object());
+        let expected_shots = detail["shots"].as_array().unwrap().len();
+        assert_eq!(
+            detail["output_forensics"]["shots"].as_array().unwrap().len(),
+            expected_shots
+        );
+        assert!(detail["forensics_comparison"].is_object());
+        assert_eq!(
+            detail["forensics_comparison"]["compared_against"],
+            serde_json::json!("source_video")
+        );
+        assert!(
+            detail["forensics_comparison"]["overall_match_score"]
+                .as_u64()
+                .unwrap()
+                <= 100
+        );
+
+        let events_before = state.orchestrator.get_event_history(&run_id);
+        assert!(events_before
+            .iter()
+            .any(|e| e.event_type == "source_forensics_ready"));
+        assert_eq!(
+            events_before
+                .iter()
+                .filter(|e| e.event_type == "output_forensics_ready")
+                .count(),
+            1
+        );
+
+        let exp_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/runs/{run_id}/export"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"allow_warning":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp_resp.status(), StatusCode::OK);
+        let exp_bytes = exp_resp.into_body().collect().await.unwrap().to_bytes();
+        let exp_json: serde_json::Value = serde_json::from_slice(&exp_bytes).unwrap();
+        assert_eq!(exp_json["win_score_delta"], serde_json::json!(2));
+
+        // Step 4 single-shot rebuild on Shot 0 must refresh output_forensics and forensics_comparison.
+        let regen_run = state
+            .orchestrator
+            .regenerate_single_shot(&run_id, 0, None, None, None, Some(5.0))
+            .await
+            .expect("Step 4 regenerate_single_shot should succeed");
+        assert_eq!(regen_run.status, "completed");
+        assert!(regen_run.output_forensics.is_some());
+        assert!(regen_run.forensics_comparison.is_some());
+
+        let regen_out = regen_run.output_forensics.as_ref().unwrap();
+        assert_eq!(regen_out.shots.len(), expected_shots);
+        let regen_cmp = regen_run.forensics_comparison.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(regen_cmp.compared_against).unwrap(),
+            serde_json::json!("source_video")
+        );
+        assert!(regen_cmp.overall_match_score <= 100);
+
+        let events_after = state.orchestrator.get_event_history(&run_id);
+        assert_eq!(
+            events_after
+                .iter()
+                .filter(|e| e.event_type == "output_forensics_ready")
+                .count(),
+            2
+        );
     }
 }
