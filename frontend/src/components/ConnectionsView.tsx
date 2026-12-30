@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
+  installAsrModels,
   installMissingTools,
   launchGflowLogin,
   normalizeVoicePreset,
   updateSettings,
 } from '../api/client';
-import type { AppSettings, PreflightResult, RunMode, VideoModel } from '../types';
+import type { AppSettings, AsrMode, PreflightResult, RunMode, VideoModel } from '../types';
 import { CheckCircleIcon, DownloadIcon, RefreshIcon } from './Icons';
 
 interface ConnectionsViewProps {
@@ -27,7 +28,14 @@ interface ToolStatusCard {
   onAction?: () => void;
   actionBusy?: boolean;
   optional?: boolean;
+  extraContent?: ReactNode;
 }
+
+const DEFAULT_TINYASR_LANGS = [
+  { code: 'vi', label: 'Tiếng Việt', installed: false, size_mb: 35.1 },
+  { code: 'en', label: 'Tiếng Anh', installed: false, size_mb: 33.4 },
+  { code: 'zh', label: 'Tiếng Trung', installed: false, size_mb: 37.2 },
+];
 
 export function ConnectionsView({
   preflight,
@@ -40,6 +48,7 @@ export function ConnectionsView({
   const [profileName, setProfileName] = useState(settings?.default_profile ?? 'default');
   const [videoModel, setVideoModel] = useState<VideoModel>(settings?.default_video_model ?? 'omni-1.2');
   const [voiceId, setVoiceId] = useState(normalizeVoicePreset(settings?.default_voice_id));
+  const [asrMode, setAsrMode] = useState<AsrMode>(settings?.asr_mode ?? 'parallel');
   const [burnSubtitles, setBurnSubtitles] = useState<boolean>(settings?.burn_subtitles ?? true);
   const [agyModel, setAgyModel] = useState(settings?.agy_model ?? '');
   const [runMode, setRunMode] = useState<RunMode>(settings?.default_run_mode ?? 'auto');
@@ -49,6 +58,7 @@ export function ConnectionsView({
   const [error, setError] = useState<string | null>(null);
 
   const [installingTools, setInstallingTools] = useState(false);
+  const [installingAsr, setInstallingAsr] = useState(false);
   const [launchingLogin, setLaunchingLogin] = useState(false);
   const [toolNotice, setToolNotice] = useState<string | null>(null);
   const [toolError, setToolError] = useState<string | null>(null);
@@ -58,6 +68,7 @@ export function ConnectionsView({
     setProfileName(settings.default_profile);
     setVideoModel(settings.default_video_model);
     setVoiceId(normalizeVoicePreset(settings.default_voice_id));
+    setAsrMode(settings.asr_mode ?? 'parallel');
     setBurnSubtitles(settings.burn_subtitles ?? true);
     setAgyModel(settings.agy_model);
     setRunMode(settings.default_run_mode);
@@ -93,6 +104,28 @@ export function ConnectionsView({
     }
   };
 
+  const handleInstallAsr = async (languages: string[]) => {
+    setInstallingAsr(true);
+    setToolNotice(null);
+    setToolError(null);
+    try {
+      const updated = await installAsrModels(languages);
+      onPreflightUpdated?.(updated);
+      const installed = updated.installed_asr_models ?? [];
+      setToolNotice(
+        installed.length > 0
+          ? `Đã tải và xác thực gói tinyasr: ${installed.join(', ')}.`
+          : 'Các gói mô hình lời thoại (tinyasr) đã sẵn sàng.',
+      );
+    } catch (err) {
+      setToolError(
+        err instanceof Error ? err.message : 'Không thể tải gói mô hình tinyasr.',
+      );
+    } finally {
+      setInstallingAsr(false);
+    }
+  };
+
   const handleGflowLogin = async () => {
     setLaunchingLogin(true);
     setToolNotice(null);
@@ -111,6 +144,22 @@ export function ConnectionsView({
   };
 
   const gflowNeedsLogin = Boolean(preflight?.gflow?.installed && !preflight?.gflow?.authenticated);
+
+  const tinyasrInfo = preflight?.tinyasr;
+  const tinyasrLangs =
+    tinyasrInfo?.available_languages && tinyasrInfo.available_languages.length > 0
+      ? tinyasrInfo.available_languages
+      : DEFAULT_TINYASR_LANGS;
+  const installedLangSet = new Set(tinyasrInfo?.installed_languages ?? []);
+  const isLangInstalled = (code: string) =>
+    installedLangSet.has(code) || Boolean(tinyasrLangs.find((l) => l.code === code)?.installed);
+  const hasVi = isLangInstalled('vi');
+  const missingTinyAsrLangs = ['vi', 'en', 'zh'].filter((code) => !isLangInstalled(code));
+  const tinyasrReady = Boolean(tinyasrInfo?.core_ready && (tinyasrInfo.installed_languages?.length ?? 0) > 0);
+  const savedAsrMode = settings?.asr_mode ?? tinyasrInfo?.mode;
+  const tinyasrEnabled = savedAsrMode
+    ? savedAsrMode !== 'off'
+    : Boolean(tinyasrInfo?.enabled ?? asrMode !== 'off');
 
   const cards: ToolStatusCard[] = [
     {
@@ -169,6 +218,57 @@ export function ConnectionsView({
       detail: 'Tích hợp sẵn Pure Rust (DSP + chuyển động + đối chiếu)',
       hint: 'Không cần cài Python hay rea-video',
     },
+    {
+      name: 'tinyasr',
+      ok: tinyasrReady,
+      optional: true,
+      detail: `${tinyasrInfo?.core_ready ? 'VAD + LID sẵn sàng' : 'Chưa tải lõi VAD + LID'}${!tinyasrEnabled ? ' · Đang tắt' : ''}`,
+      hint: tinyasrInfo?.models_dir || 'Lưu cục bộ trong thư mục dữ liệu ứng dụng',
+      extraContent: (
+        <>
+          <div className="tinyasr-lang-pills" aria-label="Gói ngôn ngữ tinyasr">
+            {['vi', 'en', 'zh'].map((code) => {
+              const installed = isLangInstalled(code);
+              const meta = tinyasrLangs.find((l) => l.code === code);
+              return (
+                <span
+                  key={code}
+                  className={`pill ${installed ? 'pill-green' : 'pill-neutral'}`}
+                  title={meta ? `${meta.label} (~${meta.size_mb.toFixed(1)} MB)` : code.toUpperCase()}
+                >
+                  {code.toUpperCase()}
+                  {installed ? ' ✓' : ''}
+                </span>
+              );
+            })}
+          </div>
+          {missingTinyAsrLangs.length > 0 && (
+            <div className="tinyasr-actions">
+              {!hasVi && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ height: 26, fontSize: 11.5, padding: '0 9px' }}
+                  disabled={installingAsr || installingTools || refreshing}
+                  onClick={() => void handleInstallAsr(['vi'])}
+                >
+                  {installingAsr ? 'Đang tải...' : 'Tải gói VI (~41 MB)'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-quiet"
+                style={{ height: 26, fontSize: 11.5, padding: '0 9px' }}
+                disabled={installingAsr || installingTools || refreshing}
+                onClick={() => void handleInstallAsr(missingTinyAsrLangs)}
+              >
+                {installingAsr ? 'Đang tải...' : 'Tải đủ VI + EN + ZH (~111 MB)'}
+              </button>
+            </div>
+          )}
+        </>
+      ),
+    },
   ];
 
   const handleSave = async (ev: React.FormEvent) => {
@@ -187,6 +287,7 @@ export function ConnectionsView({
         default_profile: cleanProfile,
         default_video_model: videoModel,
         default_voice_id: voiceId,
+        asr_mode: asrMode,
         burn_subtitles: burnSubtitles,
         agy_model: agyModel.trim(),
         default_run_mode: runMode,
@@ -216,7 +317,7 @@ export function ConnectionsView({
               <button
                 type="button"
                 className="btn-primary"
-                disabled={installingTools || refreshing}
+                disabled={installingTools || installingAsr || refreshing}
                 onClick={() => void handleInstallTools()}
               >
                 <DownloadIcon size={13} />
@@ -226,7 +327,7 @@ export function ConnectionsView({
             <button
               type="button"
               className="btn-secondary"
-              disabled={refreshing || installingTools}
+              disabled={refreshing || installingTools || installingAsr}
               onClick={() => void onRefreshPreflight()}
             >
               <RefreshIcon size={13} />
@@ -261,6 +362,7 @@ export function ConnectionsView({
                 <div className="mono" style={{ fontSize: 10.5, color: 'var(--ink-secondary)', wordBreak: 'break-all' }}>
                   {card.hint}
                 </div>
+                {card.extraContent}
                 {card.errorDetail && (
                   <div className="mono" style={{ fontSize: 10.5, color: 'var(--danger, #c93b2b)', wordBreak: 'break-word' }}>
                     {card.errorDetail}
@@ -323,6 +425,21 @@ export function ConnectionsView({
             <option value="vi_female_natural">Giọng nữ tự nhiên + âm thanh gốc (VN)</option>
             <option value="vi_male_natural">Giọng nam rõ chữ + âm thanh gốc (VN)</option>
             <option value="asmr_no_voice">Chỉ âm thanh ASMR sản phẩm (Không thoại)</option>
+          </select>
+        </div>
+
+        <div>
+          <label htmlFor="cfg-asr-mode" className="field-label">Phân tích lời thoại (tinyasr)</label>
+          <select
+            id="cfg-asr-mode"
+            name="asr_mode"
+            className="select"
+            value={asrMode}
+            onChange={(e) => setAsrMode(e.target.value as AsrMode)}
+          >
+            <option value="parallel">Song song cùng AI (mặc định)</option>
+            <option value="fast_offload">Ưu tiên nhanh &amp; nhẹ (fast_offload)</option>
+            <option value="off">Tắt phân tích lời thoại</option>
           </select>
         </div>
 

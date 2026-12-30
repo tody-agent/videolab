@@ -3976,6 +3976,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyasr"
+version = "0.1.0"
+
+[[package]]
 name = "tinystr"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4354,10 +4358,14 @@ dependencies = [
 name = "videolab-forensics"
 version = "0.3.0"
 dependencies = [
+ "flate2",
+ "hex",
  "rustfft",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
+ "tinyasr",
  "which",
 ]
 

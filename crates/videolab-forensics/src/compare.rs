@@ -1,7 +1,9 @@
+use std::collections::HashSet;
+
 use crate::models::{
-    AnomalyCode, AnomalySeverity, CameraMotionKind, CompareContext, ComparedAgainst,
-    ForensicAnomaly, ForensicShot, PlannedShotRef, ReferenceTarget, RemakeComparisonReport,
-    ShotComparisonRow, ShotMatchStatus, VideoForensicsReport,
+    AnomalyCode, AnomalySeverity, AsrStatus, CameraMotionKind, CompareContext, ComparedAgainst,
+    ForensicAnomaly, ForensicShot, OutputTranscriptComparison, PlannedShotRef, ReferenceTarget,
+    RemakeComparisonReport, ShotComparisonRow, ShotMatchStatus, VideoForensicsReport,
 };
 
 const WEIGHT_PACING: f64 = 35.0;
@@ -10,6 +12,179 @@ const WEIGHT_AUDIO: f64 = 30.0;
 const FROZEN_DUP_RATIO_THRESHOLD: f64 = 0.92;
 const SILENT_SPEECH_RMS_THRESHOLD: f64 = -52.0;
 const ASMR_PRESET: &str = "asmr_no_voice";
+const MIN_SCRIPT_WORDS_FOR_DRIFT: usize = 6;
+const LANG_MISMATCH_CONFIDENCE_THRESHOLD: f64 = 0.75;
+const SCRIPT_DRIFT_WARN_THRESHOLD: f64 = 0.10;
+const SCRIPT_DRIFT_INFO_THRESHOLD: f64 = 0.25;
+
+fn normalize_vi_tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn spoken_match_ratio_from_tokens(planned_tokens: &[String], spoken_text: &str) -> Option<f64> {
+    if planned_tokens.is_empty() {
+        return None;
+    }
+    let spoken_tokens: HashSet<String> = normalize_vi_tokens(spoken_text).into_iter().collect();
+    let matched = planned_tokens
+        .iter()
+        .filter(|tok| spoken_tokens.contains(tok.as_str()))
+        .count();
+    Some(matched as f64 / planned_tokens.len() as f64)
+}
+
+pub fn compute_spoken_match_ratio(planned_script_vi: &str, spoken_text: &str) -> Option<f64> {
+    let planned_tokens = normalize_vi_tokens(planned_script_vi);
+    spoken_match_ratio_from_tokens(&planned_tokens, spoken_text)
+}
+
+fn normalize_lang_base(lang: &str) -> String {
+    let trimmed = lang.trim();
+    trimmed
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+fn evaluate_output_transcript(
+    output: &VideoForensicsReport,
+    voice_preset: &str,
+    planned_shots: &[PlannedShotRef],
+    shot_rows: &mut [ShotComparisonRow],
+    anomalies: &mut Vec<ForensicAnomaly>,
+) -> Option<OutputTranscriptComparison> {
+    if voice_preset == ASMR_PRESET {
+        return None;
+    }
+    let transcript = output.audio.as_ref().and_then(|a| a.transcript.as_ref())?;
+
+    if matches!(
+        transcript.status,
+        AsrStatus::Ok | AsrStatus::ModelNotInstalled | AsrStatus::UnsupportedLanguage
+    ) {
+        if let (Some(lang), Some(confidence)) = (
+            transcript.detected_language.as_deref(),
+            transcript.language_confidence,
+        ) {
+            let trimmed_lang = lang.trim();
+            let base = normalize_lang_base(trimmed_lang);
+            if !base.is_empty()
+                && base != "vi"
+                && base != "silent"
+                && confidence.is_finite()
+                && confidence >= LANG_MISMATCH_CONFIDENCE_THRESHOLD
+            {
+                anomalies.push(ForensicAnomaly {
+                    code: AnomalyCode::SpeechLanguageMismatch,
+                    shot_index: None,
+                    severity: AnomalySeverity::Warn,
+                    message_vi: format!(
+                        "Phát hiện lời thoại bằng ngôn ngữ '{}' (độ tin cậy {:.0}%) thay vì tiếng Việt.",
+                        trimmed_lang,
+                        confidence * 100.0
+                    ),
+                });
+            }
+        }
+    }
+
+    let script_coverage_ratio = match transcript.status {
+        AsrStatus::Ok => {
+            let mut ratios = Vec::new();
+            for (idx, row) in shot_rows.iter_mut().enumerate() {
+                row.spoken_text = output.shots.get(idx).and_then(|s| s.spoken_text.clone());
+                let planned = planned_shots
+                    .iter()
+                    .find(|p| p.shot_index == row.shot_index)
+                    .or_else(|| planned_shots.get(idx));
+                let Some(p) = planned else {
+                    continue;
+                };
+                let planned_tokens = normalize_vi_tokens(&p.script_vi);
+                let planned_word_count = planned_tokens.len();
+                if planned_word_count == 0 {
+                    continue;
+                }
+                let spoken = row.spoken_text.as_deref().unwrap_or("");
+                let ratio = spoken_match_ratio_from_tokens(&planned_tokens, spoken).unwrap_or(0.0);
+                row.spoken_match_ratio = Some(ratio);
+                ratios.push(ratio);
+
+                if planned_word_count >= MIN_SCRIPT_WORDS_FOR_DRIFT {
+                    if spoken.trim().is_empty() || ratio < SCRIPT_DRIFT_WARN_THRESHOLD {
+                        let message_vi = if spoken.trim().is_empty() {
+                            format!(
+                                "Cảnh {} có kịch bản ({planned_word_count} từ) nhưng không nghe thấy lời thoại khớp.",
+                                row.shot_index + 1
+                            )
+                        } else {
+                            format!(
+                                "Cảnh {} đọc lệch nhiều so với kịch bản (khớp {:.0}%).",
+                                row.shot_index + 1,
+                                ratio * 100.0
+                            )
+                        };
+                        anomalies.push(ForensicAnomaly {
+                            code: AnomalyCode::ScriptDrift,
+                            shot_index: Some(row.shot_index),
+                            severity: AnomalySeverity::Warn,
+                            message_vi,
+                        });
+                    } else if ratio < SCRIPT_DRIFT_INFO_THRESHOLD {
+                        anomalies.push(ForensicAnomaly {
+                            code: AnomalyCode::ScriptDrift,
+                            shot_index: Some(row.shot_index),
+                            severity: AnomalySeverity::Info,
+                            message_vi: format!(
+                                "Cảnh {} chỉ khớp một phần kịch bản ({:.0}%).",
+                                row.shot_index + 1,
+                                ratio * 100.0
+                            ),
+                        });
+                    }
+                }
+            }
+            if ratios.is_empty() {
+                None
+            } else {
+                Some(ratios.iter().sum::<f64>() / ratios.len() as f64)
+            }
+        }
+        AsrStatus::NoSpeech => {
+            if planned_shots
+                .iter()
+                .any(|p| normalize_vi_tokens(&p.script_vi).len() >= MIN_SCRIPT_WORDS_FOR_DRIFT)
+            {
+                anomalies.push(ForensicAnomaly {
+                    code: AnomalyCode::ScriptDrift,
+                    shot_index: None,
+                    severity: AnomalySeverity::Warn,
+                    message_vi: "Kịch bản dự kiến có lời thoại nhưng không phát hiện tiếng người trong video đầu ra.".to_string(),
+                });
+            }
+            None
+        }
+        AsrStatus::ModelNotInstalled
+        | AsrStatus::UnsupportedLanguage
+        | AsrStatus::Disabled
+        | AsrStatus::Error => None,
+    };
+
+    Some(OutputTranscriptComparison {
+        status: transcript.status,
+        detected_language: transcript.detected_language.clone(),
+        language_confidence: transcript.language_confidence,
+        full_text: transcript.full_text.clone(),
+        script_coverage_ratio,
+        policy_warnings_vi: Vec::new(),
+        note_vi: transcript.note_vi.clone(),
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MotionFamily {
@@ -451,6 +626,8 @@ fn compare_against_report(
             rms_dbfs: rms,
             status,
             note_vi: notes.join(" "),
+            spoken_text: None,
+            spoken_match_ratio: None,
         });
     }
 
@@ -481,6 +658,13 @@ fn compare_against_report(
     );
 
     let overall_match_score = combine_scores(pacing_score, camera_motion_score, audio_score);
+    let output_transcript = evaluate_output_transcript(
+        output,
+        ctx.voice_preset,
+        ctx.planned_shots,
+        &mut shot_rows,
+        &mut anomalies,
+    );
 
     RemakeComparisonReport {
         compared_against,
@@ -496,6 +680,7 @@ fn compare_against_report(
         output_speech_ratio: output.audio.as_ref().map(|a| a.speech_ratio),
         shot_rows,
         anomalies,
+        output_transcript,
     }
 }
 
@@ -646,6 +831,8 @@ fn compare_against_planned(
             rms_dbfs: rms,
             status,
             note_vi: notes.join(" "),
+            spoken_text: None,
+            spoken_match_ratio: None,
         });
     }
 
@@ -675,6 +862,13 @@ fn compare_against_planned(
     );
 
     let overall_match_score = combine_scores(pacing_score, camera_motion_score, audio_score);
+    let output_transcript = evaluate_output_transcript(
+        output,
+        ctx.voice_preset,
+        planned_shots,
+        &mut shot_rows,
+        &mut anomalies,
+    );
 
     RemakeComparisonReport {
         compared_against: ComparedAgainst::PlannedShots,
@@ -690,6 +884,7 @@ fn compare_against_planned(
         output_speech_ratio: output.audio.as_ref().map(|a| a.speech_ratio),
         shot_rows,
         anomalies,
+        output_transcript,
     }
 }
 
@@ -732,7 +927,7 @@ mod tests {
     use super::*;
     use crate::models::{
         AudioForensics, CameraTrajectory, MotionRegime, ProductionGuess, ProductionKind,
-        SpatialMetrics, TransitionKind,
+        SpatialMetrics, SpeechTranscript, TransitionKind,
     };
 
     fn make_shot(
@@ -778,6 +973,7 @@ mod tests {
             has_speech,
             rms_dbfs,
             peak_frame_sec: (start_sec + end_sec) * 0.5,
+            spoken_text: None,
         }
     }
 
@@ -856,6 +1052,7 @@ mod tests {
             beat_times_sec: Vec::new(),
             beat_sync_ratio: None,
             sfx_hits: Vec::new(),
+            transcript: None,
         };
         let out_audio = AudioForensics {
             duration_sec: 3.0,
@@ -869,6 +1066,7 @@ mod tests {
             beat_times_sec: Vec::new(),
             beat_sync_ratio: None,
             sfx_hits: Vec::new(),
+            transcript: None,
         };
         let src = make_report(
             vec![
@@ -892,12 +1090,14 @@ mod tests {
                 duration_sec: 1.5,
                 camera_angle: "push in".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
             PlannedShotRef {
                 shot_index: 1,
                 duration_sec: 1.5,
                 camera_angle: "static".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
         ];
         let raw_rms = [Some(-58.0), Some(-22.0)];
@@ -961,6 +1161,7 @@ mod tests {
             beat_times_sec: vec![0.5, 1.0, 1.5],
             beat_sync_ratio: Some(0.8),
             sfx_hits: Vec::new(),
+            transcript: None,
         };
         let out = make_report(
             vec![
@@ -976,12 +1177,14 @@ mod tests {
                 duration_sec: 1.5,
                 camera_angle: "đẩy vào chậm".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
             PlannedShotRef {
                 shot_index: 1,
                 duration_sec: 1.5,
                 camera_angle: "lia trái".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
         ];
         // With bgm_enabled and missing raw RMS for shot 0, must NOT fall back to masked -20 dBFS.
@@ -1022,6 +1225,7 @@ mod tests {
             beat_times_sec: Vec::new(),
             beat_sync_ratio: None,
             sfx_hits: Vec::new(),
+            transcript: None,
         };
         let src = make_report(
             vec![
@@ -1090,12 +1294,14 @@ mod tests {
                 duration_sec: 1.5,
                 camera_angle: "push in".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
             PlannedShotRef {
                 shot_index: 1,
                 duration_sec: 1.5,
                 camera_angle: "push in".to_string(),
                 has_script: false,
+                script_vi: String::new(),
             },
         ];
         let planned_out = make_report(out.shots[..2].to_vec(), true, src.audio.clone());
@@ -1134,6 +1340,7 @@ mod tests {
             beat_times_sec: Vec::new(),
             beat_sync_ratio: None,
             sfx_hits: Vec::new(),
+            transcript: None,
         };
         let two_src = make_report(
             vec![
@@ -1157,12 +1364,14 @@ mod tests {
                 duration_sec: 1.5,
                 camera_angle: "static".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
             PlannedShotRef {
                 shot_index: 1,
                 duration_sec: 1.5,
                 camera_angle: "static".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
         ];
 
@@ -1189,5 +1398,476 @@ mod tests {
         // Expected: (0.45 * 1.0 + 0.35 * 0.0) / 0.80 = 0.5625 -> 56 (NOT (0.45 + 0.175) / 0.80 = 78).
         assert_eq!(unmeasured_cmp.audio_score, Some(56));
         assert_eq!(diluted_cmp.audio_score, Some(78));
+    }
+
+    fn make_transcript(
+        status: AsrStatus,
+        detected_language: Option<&str>,
+        language_confidence: Option<f64>,
+        full_text: &str,
+    ) -> SpeechTranscript {
+        SpeechTranscript {
+            engine: "tinyasr".to_string(),
+            status,
+            detected_language: detected_language.map(str::to_string),
+            language_confidence,
+            full_text: full_text.to_string(),
+            segments: Vec::new(),
+            word_count: full_text.split_whitespace().count(),
+            words_per_sec: None,
+            asr_ms: 50,
+            note_vi: None,
+        }
+    }
+
+    fn make_audio(duration_sec: f64, transcript: Option<SpeechTranscript>) -> AudioForensics {
+        AudioForensics {
+            duration_sec,
+            rms_dbfs: -20.0,
+            peak_dbfs: -3.0,
+            silent_ratio: 0.1,
+            speech_ratio: 0.6,
+            voice_segments: Vec::new(),
+            music_present: false,
+            bpm: None,
+            beat_times_sec: Vec::new(),
+            beat_sync_ratio: None,
+            sfx_hits: Vec::new(),
+            transcript,
+        }
+    }
+
+    #[test]
+    fn test_spoken_match_ratio_preserves_vietnamese_diacritics() {
+        let ratio = compute_spoken_match_ratio(
+            "Dùng thử thấy kết cấu nhẹ thấm nhanh",
+            "dùng thử thấy kết cấu nhẹ, thấm nhanh!",
+        )
+        .expect("non-empty planned script returns ratio");
+        assert!(ratio >= 0.99, "expected >= 0.99, got {ratio}");
+
+        let diacritic_ratio = compute_spoken_match_ratio("da mặt sáng", "đá lạnh")
+            .expect("non-empty planned script returns ratio");
+        assert_eq!(diacritic_ratio, 0.0);
+
+        assert!(compute_spoken_match_ratio("   , !  ", "xin chào").is_none());
+        assert_eq!(compute_spoken_match_ratio("xin chào bạn", ""), Some(0.0));
+    }
+
+    #[test]
+    fn test_compare_remake_emits_language_mismatch_on_model_not_installed_and_no_speech_drift() {
+        let planned = [PlannedShotRef {
+            shot_index: 0,
+            duration_sec: 2.0,
+            camera_angle: "static".to_string(),
+            has_script: true,
+            script_vi: "Dùng thử thấy kết cấu nhẹ thấm nhanh".to_string(),
+        }];
+        let src = make_report(
+            vec![make_shot(
+                0,
+                0.0,
+                2.0,
+                CameraMotionKind::Static,
+                0.1,
+                Some(-20.0),
+                true,
+            )],
+            true,
+            Some(make_audio(2.0, None)),
+        );
+        let voice_ctx = CompareContext {
+            planned_shots: &planned,
+            voice_preset: "vi_female_natural",
+            bgm_enabled: false,
+            raw_clip_rms_dbfs: &[],
+        };
+
+        // 1. ModelNotInstalled with high-confidence English detection
+        let out_missing = make_report(
+            src.shots.clone(),
+            true,
+            Some(make_audio(
+                2.0,
+                Some(make_transcript(
+                    AsrStatus::ModelNotInstalled,
+                    Some("en"),
+                    Some(0.88),
+                    "",
+                )),
+            )),
+        );
+        let cmp_missing = compare_remake(ReferenceTarget::SourceVideo(&src), &out_missing, &voice_ctx);
+        assert!(cmp_missing.anomalies.iter().any(|a| {
+            a.code == AnomalyCode::SpeechLanguageMismatch
+                && a.severity == AnomalySeverity::Warn
+                && a.shot_index.is_none()
+        }));
+        let out_tr = cmp_missing
+            .output_transcript
+            .as_ref()
+            .expect("output_transcript should be populated");
+        assert_eq!(out_tr.status, AsrStatus::ModelNotInstalled);
+        assert_eq!(out_tr.detected_language.as_deref(), Some("en"));
+        assert_eq!(out_tr.language_confidence, Some(0.88));
+        assert!(out_tr.script_coverage_ratio.is_none());
+        assert!(out_tr.policy_warnings_vi.is_empty());
+
+        // 2. UnsupportedLanguage with high-confidence Korean detection
+        let out_unsupported = make_report(
+            src.shots.clone(),
+            true,
+            Some(make_audio(
+                2.0,
+                Some(make_transcript(
+                    AsrStatus::UnsupportedLanguage,
+                    Some("ko"),
+                    Some(0.81),
+                    "",
+                )),
+            )),
+        );
+        let cmp_unsupported = compare_remake(
+            ReferenceTarget::SourceVideo(&src),
+            &out_unsupported,
+            &voice_ctx,
+        );
+        assert!(cmp_unsupported.anomalies.iter().any(|a| {
+            a.code == AnomalyCode::SpeechLanguageMismatch
+                && a.severity == AnomalySeverity::Warn
+                && a.shot_index.is_none()
+        }));
+        assert_eq!(
+            cmp_unsupported
+                .output_transcript
+                .as_ref()
+                .map(|t| t.status),
+            Some(AsrStatus::UnsupportedLanguage)
+        );
+
+        // 3. NoSpeech with 8-word planned script -> single video-level ScriptDrift (Warn)
+        let out_no_speech = make_report(
+            src.shots.clone(),
+            true,
+            Some(make_audio(
+                2.0,
+                Some(make_transcript(
+                    AsrStatus::NoSpeech,
+                    Some("silent"),
+                    None,
+                    "",
+                )),
+            )),
+        );
+        let cmp_no_speech = compare_remake(
+            ReferenceTarget::SourceVideo(&src),
+            &out_no_speech,
+            &voice_ctx,
+        );
+        let drift_anomalies: Vec<_> = cmp_no_speech
+            .anomalies
+            .iter()
+            .filter(|a| a.code == AnomalyCode::ScriptDrift)
+            .collect();
+        assert_eq!(drift_anomalies.len(), 1);
+        assert_eq!(drift_anomalies[0].shot_index, None);
+        assert_eq!(drift_anomalies[0].severity, AnomalySeverity::Warn);
+        assert!(!cmp_no_speech
+            .anomalies
+            .iter()
+            .any(|a| a.code == AnomalyCode::SpeechLanguageMismatch));
+
+        // 4. Same NoSpeech with asmr_no_voice -> no transcript anomalies and output_transcript == None
+        let asmr_ctx = CompareContext {
+            planned_shots: &planned,
+            voice_preset: "asmr_no_voice",
+            bgm_enabled: false,
+            raw_clip_rms_dbfs: &[],
+        };
+        let cmp_asmr =
+            compare_remake(ReferenceTarget::SourceVideo(&src), &out_no_speech, &asmr_ctx);
+        assert!(cmp_asmr.output_transcript.is_none());
+        assert!(!cmp_asmr.anomalies.iter().any(|a| {
+            matches!(
+                a.code,
+                AnomalyCode::SpeechLanguageMismatch | AnomalyCode::ScriptDrift
+            )
+        }));
+    }
+
+    #[test]
+    fn test_compare_remake_per_shot_script_drift_and_unchanged_pillar_scores() {
+        let planned = [
+            PlannedShotRef {
+                shot_index: 0,
+                duration_sec: 2.0,
+                camera_angle: "static".to_string(),
+                has_script: true,
+                script_vi: "Dùng thử thấy kết cấu nhẹ thấm nhanh".to_string(),
+            },
+            PlannedShotRef {
+                shot_index: 1,
+                duration_sec: 2.0,
+                camera_angle: "push in".to_string(),
+                has_script: true,
+                script_vi: "Một hai ba bốn năm sáu bảy tám".to_string(),
+            },
+            PlannedShotRef {
+                shot_index: 2,
+                duration_sec: 2.0,
+                camera_angle: "static".to_string(),
+                has_script: true,
+                script_vi: "Chất kem mịn giúp dưỡng ẩm suốt ngày".to_string(),
+            },
+        ];
+        let src = make_report(
+            vec![
+                make_shot(0, 0.0, 2.0, CameraMotionKind::Static, 0.1, Some(-20.0), true),
+                make_shot(1, 2.0, 4.0, CameraMotionKind::PushIn, 0.1, Some(-20.0), true),
+                make_shot(2, 4.0, 6.0, CameraMotionKind::Static, 0.1, Some(-20.0), true),
+            ],
+            true,
+            Some(make_audio(6.0, None)),
+        );
+
+        let mut shot0 = make_shot(0, 0.0, 2.0, CameraMotionKind::Static, 0.1, Some(-20.0), true);
+        shot0.spoken_text = Some("Dùng thử thấy kết cấu nhẹ, thấm nhanh".to_string());
+        let mut shot1 = make_shot(1, 2.0, 4.0, CameraMotionKind::PushIn, 0.1, Some(-20.0), true);
+        // 1 of 8 planned words overlaps -> 0.125 (12.5%, within [0.10, 0.25))
+        shot1.spoken_text = Some("một câu hoàn toàn khác hẳn".to_string());
+        let mut shot2 = make_shot(2, 4.0, 6.0, CameraMotionKind::Static, 0.1, Some(-20.0), true);
+        shot2.spoken_text = Some(String::new());
+
+        let out_with_transcript = make_report(
+            vec![shot0.clone(), shot1.clone(), shot2.clone()],
+            true,
+            Some(make_audio(
+                6.0,
+                Some(make_transcript(
+                    AsrStatus::Ok,
+                    Some("vi"),
+                    Some(0.95),
+                    "Dùng thử thấy kết cấu nhẹ, thấm nhanh một câu hoàn toàn khác hẳn",
+                )),
+            )),
+        );
+        let out_without_transcript = make_report(
+            vec![shot0, shot1, shot2],
+            true,
+            Some(make_audio(6.0, None)),
+        );
+        let ctx = CompareContext {
+            planned_shots: &planned,
+            voice_preset: "vi_female_natural",
+            bgm_enabled: false,
+            raw_clip_rms_dbfs: &[],
+        };
+
+        let cmp_with =
+            compare_remake(ReferenceTarget::SourceVideo(&src), &out_with_transcript, &ctx);
+        let cmp_without = compare_remake(
+            ReferenceTarget::SourceVideo(&src),
+            &out_without_transcript,
+            &ctx,
+        );
+
+        // Shot 0: match >= 0.8, no ScriptDrift
+        assert!(cmp_with.shot_rows[0]
+            .spoken_match_ratio
+            .is_some_and(|r| r >= 0.8));
+        assert_eq!(
+            cmp_with.shot_rows[0].spoken_text.as_deref(),
+            Some("Dùng thử thấy kết cấu nhẹ, thấm nhanh")
+        );
+        assert!(!cmp_with
+            .anomalies
+            .iter()
+            .any(|a| a.code == AnomalyCode::ScriptDrift && a.shot_index == Some(0)));
+
+        // Shot 1: 12.5% overlap -> ScriptDrift (Info, shot_index: Some(1))
+        assert!((cmp_with.shot_rows[1].spoken_match_ratio.unwrap() - 0.125).abs() < 1e-9);
+        assert!(cmp_with.anomalies.iter().any(|a| {
+            a.code == AnomalyCode::ScriptDrift
+                && a.severity == AnomalySeverity::Info
+                && a.shot_index == Some(1)
+                && a.message_vi.contains("Cảnh 2")
+        }));
+
+        // Shot 2: empty spoken_text -> ScriptDrift (Warn, shot_index: Some(2))
+        assert_eq!(cmp_with.shot_rows[2].spoken_match_ratio, Some(0.0));
+        assert!(cmp_with.anomalies.iter().any(|a| {
+            a.code == AnomalyCode::ScriptDrift
+                && a.severity == AnomalySeverity::Warn
+                && a.shot_index == Some(2)
+                && a.message_vi.contains("Cảnh 3")
+        }));
+
+        // Coverage ratio is mean across scripted shots: (1.0 + 0.125 + 0.0) / 3.0
+        let coverage = cmp_with
+            .output_transcript
+            .as_ref()
+            .and_then(|t| t.script_coverage_ratio)
+            .expect("script_coverage_ratio populated");
+        assert!((coverage - (1.125 / 3.0)).abs() < 1e-9);
+
+        // Existing 35/35/30 pillar scores remain completely untouched
+        assert_eq!(cmp_with.overall_match_score, cmp_without.overall_match_score);
+        assert_eq!(cmp_with.pacing_score, cmp_without.pacing_score);
+        assert_eq!(cmp_with.camera_motion_score, cmp_without.camera_motion_score);
+        assert_eq!(cmp_with.audio_score, cmp_without.audio_score);
+        assert!(cmp_without.output_transcript.is_none());
+    }
+
+    #[test]
+    fn test_compare_remake_planned_shots_transcript_and_edge_gates() {
+        let planned = [
+            PlannedShotRef {
+                shot_index: 0,
+                duration_sec: 2.0,
+                camera_angle: "static".to_string(),
+                has_script: true,
+                // Only 5 words -> must NOT trigger ScriptDrift even if unspoken
+                script_vi: "Một hai ba bốn năm".to_string(),
+            },
+            PlannedShotRef {
+                shot_index: 1,
+                duration_sec: 2.0,
+                camera_angle: "static".to_string(),
+                has_script: true,
+                script_vi: "Dùng thử thấy kết cấu nhẹ thấm nhanh".to_string(),
+            },
+        ];
+        let mut shot0 = make_shot(0, 0.0, 2.0, CameraMotionKind::Static, 0.1, Some(-20.0), true);
+        shot0.spoken_text = None;
+        let mut shot1 = make_shot(1, 2.0, 4.0, CameraMotionKind::Static, 0.1, Some(-20.0), true);
+        shot1.spoken_text = Some("sản phẩm khác hoàn toàn".to_string());
+
+        // PlannedShots path with vi-VN (no language mismatch) and Ok status
+        let out_ok = make_report(
+            vec![shot0.clone(), shot1.clone()],
+            true,
+            Some(make_audio(
+                4.0,
+                Some(make_transcript(
+                    AsrStatus::Ok,
+                    Some("vi-VN"),
+                    Some(0.92),
+                    "sản phẩm khác hoàn toàn",
+                )),
+            )),
+        );
+        // Intentionally leave ctx.planned_shots empty to ensure compare_against_planned uses target slice.
+        let ctx_empty_planned = CompareContext {
+            planned_shots: &[],
+            voice_preset: "vi_female_natural",
+            bgm_enabled: false,
+            raw_clip_rms_dbfs: &[],
+        };
+        let cmp = compare_remake(
+            ReferenceTarget::PlannedShots(&planned),
+            &out_ok,
+            &ctx_empty_planned,
+        );
+        assert!(cmp.output_transcript.is_some());
+        assert!(!cmp
+            .anomalies
+            .iter()
+            .any(|a| a.code == AnomalyCode::SpeechLanguageMismatch));
+        assert!(!cmp
+            .anomalies
+            .iter()
+            .any(|a| a.code == AnomalyCode::ScriptDrift && a.shot_index == Some(0)));
+        assert!(cmp.anomalies.iter().any(|a| {
+            a.code == AnomalyCode::ScriptDrift
+                && a.severity == AnomalySeverity::Warn
+                && a.shot_index == Some(1)
+        }));
+        assert_eq!(cmp.shot_rows[0].spoken_match_ratio, Some(0.0));
+        assert_eq!(cmp.shot_rows[1].spoken_match_ratio, Some(0.0));
+        assert_eq!(
+            cmp.shot_rows[1].spoken_text.as_deref(),
+            Some("sản phẩm khác hoàn toàn")
+        );
+
+        // Low confidence (< 0.75) and Disabled/Error statuses must NOT emit SpeechLanguageMismatch
+        for (status, lang, conf) in [
+            (AsrStatus::Ok, Some("en"), Some(0.74)),
+            (AsrStatus::Disabled, Some("en"), Some(0.99)),
+            (AsrStatus::Error, Some("en"), Some(0.99)),
+            (AsrStatus::NoSpeech, Some("en"), Some(0.99)),
+            (AsrStatus::Ok, Some("silent"), Some(0.99)),
+        ] {
+            let out_case = make_report(
+                vec![shot0.clone()],
+                true,
+                Some(make_audio(
+                    2.0,
+                    Some(make_transcript(status, lang, conf, "")),
+                )),
+            );
+            let cmp_case = compare_remake(
+                ReferenceTarget::PlannedShots(&planned[..1]),
+                &out_case,
+                &ctx_empty_planned,
+            );
+            assert!(
+                !cmp_case
+                    .anomalies
+                    .iter()
+                    .any(|a| a.code == AnomalyCode::SpeechLanguageMismatch),
+                "unexpected mismatch for status={status:?} lang={lang:?} conf={conf:?}"
+            );
+            // Only 5 words in planned[0], so NoSpeech must NOT emit ScriptDrift either.
+            assert!(
+                !cmp_case
+                    .anomalies
+                    .iter()
+                    .any(|a| a.code == AnomalyCode::ScriptDrift),
+                "unexpected drift for 5-word script status={status:?}"
+            );
+        }
+
+        // High-confidence English on PlannedShots path with AsrStatus::Ok MUST emit SpeechLanguageMismatch.
+        let out_en_ok = make_report(
+            vec![shot0],
+            true,
+            Some(make_audio(
+                2.0,
+                Some(make_transcript(
+                    AsrStatus::Ok,
+                    Some("en-US"),
+                    Some(0.75),
+                    "hello world",
+                )),
+            )),
+        );
+        let cmp_en_ok = compare_remake(
+            ReferenceTarget::PlannedShots(&planned[..1]),
+            &out_en_ok,
+            &ctx_empty_planned,
+        );
+        assert!(cmp_en_ok.anomalies.iter().any(|a| {
+            a.code == AnomalyCode::SpeechLanguageMismatch
+                && a.severity == AnomalySeverity::Warn
+                && a.shot_index.is_none()
+        }));
+
+        // asmr_no_voice with AsrStatus::Ok also returns output_transcript: None and leaves rows blank.
+        let asmr_ctx = CompareContext {
+            planned_shots: &planned,
+            voice_preset: "asmr_no_voice",
+            bgm_enabled: false,
+            raw_clip_rms_dbfs: &[],
+        };
+        let cmp_asmr = compare_remake(ReferenceTarget::PlannedShots(&planned), &out_ok, &asmr_ctx);
+        assert!(cmp_asmr.output_transcript.is_none());
+        assert!(cmp_asmr.shot_rows[1].spoken_text.is_none());
+        assert!(cmp_asmr.shot_rows[1].spoken_match_ratio.is_none());
+        assert!(!cmp_asmr.anomalies.iter().any(|a| {
+            matches!(
+                a.code,
+                AnomalyCode::SpeechLanguageMismatch | AnomalyCode::ScriptDrift
+            )
+        }));
     }
 }

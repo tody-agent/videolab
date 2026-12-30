@@ -108,6 +108,14 @@ export function installMissingTools(): Promise<PreflightResult> {
   });
 }
 
+export function installAsrModels(languages: string[]): Promise<PreflightResult> {
+  return requestJson<PreflightResult>('/api/preflight/install-asr-models', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ languages }),
+  });
+}
+
 export function launchGflowLogin(
   profile?: string,
 ): Promise<{ launched: boolean; profile: string; message: string }> {

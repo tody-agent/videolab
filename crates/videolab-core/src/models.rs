@@ -93,6 +93,10 @@ fn default_run_mode() -> String {
     "auto".to_string()
 }
 
+fn default_asr_mode() -> String {
+    "parallel".to_string()
+}
+
 fn default_video_model() -> String {
     "omni-1.2".to_string()
 }
@@ -553,6 +557,8 @@ pub struct AppSettings {
     pub use_chrome_cookies: bool,
     #[serde(default = "default_run_mode")]
     pub default_run_mode: String,
+    #[serde(default = "default_asr_mode")]
+    pub asr_mode: String,
 }
 
 impl Default for AppSettings {
@@ -569,6 +575,7 @@ impl Default for AppSettings {
             bgm_volume: default_bgm_volume(),
             use_chrome_cookies: false,
             default_run_mode: default_run_mode(),
+            asr_mode: default_asr_mode(),
         }
     }
 }
@@ -649,6 +656,10 @@ pub fn validate_run_mode(mode: &str) -> bool {
     matches!(mode, "auto" | "demo")
 }
 
+pub fn validate_asr_mode(mode: &str) -> bool {
+    matches!(mode, "parallel" | "fast_offload" | "off")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,5 +677,20 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(raw).unwrap();
         assert!(parsed.burn_subtitles);
         assert_eq!(parsed.default_video_model, "omni-1.2");
+    }
+
+    #[test]
+    fn test_app_settings_defaults_asr_mode_parallel_and_validates() {
+        let raw = r#"{"default_profile":"default"}"#;
+        let parsed: AppSettings = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.asr_mode, "parallel");
+        assert_eq!(AppSettings::default().asr_mode, "parallel");
+
+        assert!(validate_asr_mode("parallel"));
+        assert!(validate_asr_mode("fast_offload"));
+        assert!(validate_asr_mode("off"));
+        assert!(!validate_asr_mode("invalid"));
+        assert!(!validate_asr_mode("turbo"));
+        assert!(!validate_asr_mode(""));
     }
 }

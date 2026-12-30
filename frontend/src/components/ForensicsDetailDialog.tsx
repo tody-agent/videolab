@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type {
+  AsrStatus,
   CameraMotionKind,
   MotionRegime,
   ProductionKind,
@@ -7,7 +8,15 @@ import type {
   TransitionKind,
   VideoForensicsReport,
 } from '../types';
-import { AlertIcon, XIcon } from './Icons';
+import { AlertIcon, CheckCircleIcon, XIcon } from './Icons';
+
+export const ASR_STATUS_FALLBACK_VI: Record<Exclude<AsrStatus, 'ok'>, string> = {
+  model_not_installed: 'Chưa tải gói phân tích lời thoại cục bộ (tinyasr). Vào mục Kết nối & Tín dụng để tải mô hình.',
+  no_speech: 'Không phát hiện lời thoại rõ ràng trong video.',
+  unsupported_language: 'Ngôn ngữ thoại chưa được gói mô hình cục bộ hỗ trợ.',
+  disabled: 'Phân tích lời thoại cục bộ (tinyasr) đang tắt trong cài đặt.',
+  error: 'Không thể bóc tách lời thoại từ âm thanh video.',
+};
 
 export const TRANSITION_LABELS: Record<TransitionKind, string> = {
   start: 'Mở đầu',
@@ -94,12 +103,67 @@ function formatCameraSummary(camera: VideoForensicsReport['shots'][number]['came
 export function ForensicsDetailDialog({ report, title, onClose }: ForensicsDetailDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const onCloseRef = useRef(onClose);
+  const copyTimerRef = useRef<number | null>(null);
+  const copySeqRef = useRef(0);
+  const lastCopyMsgRef = useRef('');
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [copyMessage, setCopyMessage] = useState('');
   const titleId = useId();
   const tableCaptionId = useId();
 
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
+
+  useEffect(() => {
+    copySeqRef.current += 1;
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopyState('idle');
+    setCopyMessage('');
+  }, [report]);
+
+  useEffect(() => {
+    return () => {
+      copySeqRef.current += 1;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCopyTranscript = async (text: string) => {
+    if (!text.trim()) return;
+    const seq = ++copySeqRef.current;
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    let ok = false;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
+    if (copySeqRef.current !== seq) return;
+    const baseMsg = ok ? 'Đã sao chép' : 'Không thể sao chép';
+    const nextMsg = baseMsg === lastCopyMsgRef.current ? `${baseMsg}\u00A0` : baseMsg;
+    lastCopyMsgRef.current = nextMsg;
+    setCopyState(ok ? 'copied' : 'failed');
+    setCopyMessage(nextMsg);
+    copyTimerRef.current = window.setTimeout(() => {
+      if (copySeqRef.current !== seq) return;
+      setCopyState('idle');
+      setCopyMessage('');
+      copyTimerRef.current = null;
+    }, 2200);
+  };
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -161,6 +225,7 @@ export function ForensicsDetailDialog({ report, title, onClose }: ForensicsDetai
   }, []);
 
   const audio = report?.audio ?? null;
+  const transcript = audio?.transcript ?? null;
   const transitionEntries = report ? Object.entries(report.transition_counts).filter(([, count]) => count > 0) : [];
 
   return (
@@ -286,6 +351,69 @@ export function ForensicsDetailDialog({ report, title, onClose }: ForensicsDetai
               )}
             </div>
 
+            {transcript && (
+              <div className="forensics-transcript-box" aria-label="Lời thoại bóc tách (tinyasr)">
+                <div className="forensics-transcript-head">
+                  <div className="forensics-transcript-meta">
+                    <strong style={{ fontSize: 12.5 }}>Lời thoại bóc tách (tinyasr)</strong>
+                    {transcript.detected_language && (
+                      <span className="pill pill-tint tabular-nums">
+                        {transcript.detected_language.toUpperCase()}
+                        {transcript.language_confidence !== null
+                          ? ` · ${formatPct(transcript.language_confidence)}`
+                          : ''}
+                      </span>
+                    )}
+                    {transcript.status === 'ok' && transcript.words_per_sec !== null && (
+                      <span className="pill pill-neutral tabular-nums">
+                        {transcript.words_per_sec.toFixed(1)} từ/s
+                      </span>
+                    )}
+                  </div>
+                  {transcript.status === 'ok' && transcript.full_text.trim() && (
+                    <span className="forensics-copy-wrap">
+                      <button
+                        type="button"
+                        className="btn-quiet forensics-copy-btn"
+                        onClick={() => void handleCopyTranscript(transcript.full_text)}
+                      >
+                        {copyState === 'copied' && <CheckCircleIcon size={12} />}
+                        <span>Sao chép</span>
+                      </button>
+                      <span
+                        className="forensics-copy-status"
+                        role="status"
+                        data-state={copyState}
+                      >
+                        {copyMessage}
+                      </span>
+                    </span>
+                  )}
+                </div>
+
+                {transcript.status === 'ok' ? (
+                  <div className="forensics-transcript-list scroll-region">
+                    {transcript.segments.length > 0 ? (
+                      transcript.segments.map((seg, idx) => (
+                        <div key={`${seg.start_sec}-${idx}`} className="forensics-transcript-row">
+                          <span className="mono tabular-nums forensics-transcript-time">
+                            [{seg.start_sec.toFixed(1)}–{seg.end_sec.toFixed(1)}s]
+                          </span>
+                          <span>{seg.text}</span>
+                        </div>
+                      ))
+                    ) : (
+                      <div>{transcript.full_text || '—'}</div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="forensics-transcript-muted">
+                    {transcript.note_vi || ASR_STATUS_FALLBACK_VI[transcript.status]}
+                  </p>
+                )}
+              </div>
+            )}
+
             <div
               tabIndex={0}
               role="region"
@@ -320,8 +448,15 @@ export function ForensicsDetailDialog({ report, title, onClose }: ForensicsDetai
                       <td>{MOTION_REGIME_LABELS[shot.motion_regime] ?? shot.motion_regime}</td>
                       <td>{formatPct(shot.dup_frame_ratio)}</td>
                       <td>
-                        {shot.has_speech ? 'Có thoại' : 'Không thoại'}
-                        {shot.rms_dbfs !== null ? ` · ${shot.rms_dbfs.toFixed(1)} dB` : ''}
+                        <div>
+                          {shot.has_speech ? 'Có thoại' : 'Không thoại'}
+                          {shot.rms_dbfs !== null ? ` · ${shot.rms_dbfs.toFixed(1)} dB` : ''}
+                        </div>
+                        {shot.spoken_text?.trim() && (
+                          <div className="forensics-shot-spoken" title={shot.spoken_text}>
+                            {shot.spoken_text}
+                          </div>
+                        )}
                       </td>
                       <td>
                         {Math.round(shot.spatial.sharpness)} · {formatPct(shot.spatial.safe_zone_clean_score)}

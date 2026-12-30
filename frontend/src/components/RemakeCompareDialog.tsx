@@ -5,7 +5,7 @@ import type {
   RemakeComparisonReport,
   ShotMatchStatus,
 } from '../types';
-import { CAMERA_LABELS } from './ForensicsDetailDialog';
+import { ASR_STATUS_FALLBACK_VI, CAMERA_LABELS } from './ForensicsDetailDialog';
 import { AlertIcon, CheckCircleIcon, EditIcon, InfoIcon, XCircleIcon, XIcon } from './Icons';
 
 const COMPARED_AGAINST_LABELS: Record<ComparedAgainst, string> = {
@@ -26,6 +26,8 @@ const ANOMALY_CODE_LABELS: Record<AnomalyCode, string> = {
   pacing_drift: 'Lệch nhịp cắt',
   camera_mismatch: 'Khác chuyển động máy',
   no_audio: 'Thiếu âm thanh',
+  speech_language_mismatch: 'Lệch ngôn ngữ thoại',
+  script_drift: 'Lệch lời thoại dự kiến',
 };
 
 interface RemakeCompareDialogProps {
@@ -228,6 +230,57 @@ export function RemakeCompareDialog({
               })}
             </div>
 
+            {comparison.output_transcript && (
+              <div className="forensics-transcript-box" aria-label="Lời thoại thực tế trong thành phẩm (tinyasr)">
+                <div className="forensics-transcript-head">
+                  <div className="forensics-transcript-meta">
+                    <strong style={{ fontSize: 12.5 }}>Lời thoại thực tế trong thành phẩm (tinyasr)</strong>
+                    {comparison.output_transcript.detected_language && (
+                      <span className="pill pill-tint tabular-nums">
+                        {comparison.output_transcript.detected_language.toUpperCase()}
+                        {comparison.output_transcript.language_confidence !== null
+                          ? ` · ${formatPct(comparison.output_transcript.language_confidence)}`
+                          : ''}
+                      </span>
+                    )}
+                    {comparison.output_transcript.script_coverage_ratio !== null && (
+                      <span
+                        className={`pill tabular-nums ${
+                          comparison.output_transcript.script_coverage_ratio >= 0.7
+                            ? 'pill-green'
+                            : comparison.output_transcript.script_coverage_ratio >= 0.4
+                              ? 'pill-amber'
+                              : 'pill-red'
+                        }`}
+                      >
+                        Khớp kịch bản {formatPct(comparison.output_transcript.script_coverage_ratio)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {comparison.output_transcript.policy_warnings_vi.length > 0 && (
+                  <div className="banner banner-amber" role="alert">
+                    <AlertIcon size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                    <div>{comparison.output_transcript.policy_warnings_vi.join(' · ')}</div>
+                  </div>
+                )}
+
+                {comparison.output_transcript.status === 'ok' ? (
+                  <div className="forensics-transcript-list scroll-region">
+                    {comparison.output_transcript.full_text.trim()
+                      ? comparison.output_transcript.full_text
+                      : '—'}
+                  </div>
+                ) : (
+                  <p className="forensics-transcript-muted">
+                    {comparison.output_transcript.note_vi ||
+                      ASR_STATUS_FALLBACK_VI[comparison.output_transcript.status]}
+                  </p>
+                )}
+              </div>
+            )}
+
             {comparison.anomalies.length > 0 && (
               <div className="anomaly-section">
                 <h2 className="forensics-section-title">Cảnh báo kỹ thuật ({comparison.anomalies.length})</h2>
@@ -315,7 +368,21 @@ export function RemakeCompareDialog({
                           <span>{SHOT_STATUS_LABELS[row.status] ?? row.status}</span>
                         </span>
                       </td>
-                      <td>{row.note_vi || '—'}</td>
+                      <td>
+                        <div>{row.note_vi || '—'}</div>
+                        {(row.spoken_match_ratio != null || row.spoken_text?.trim()) && (
+                          <div
+                            className="forensics-shot-spoken"
+                            title={row.spoken_text || undefined}
+                          >
+                            {row.spoken_match_ratio != null
+                              ? `Khớp thoại ${formatPct(row.spoken_match_ratio)}`
+                              : ''}
+                            {row.spoken_match_ratio != null && row.spoken_text?.trim() ? ' · ' : ''}
+                            {row.spoken_text?.trim() || ''}
+                          </div>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

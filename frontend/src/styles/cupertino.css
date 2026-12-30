@@ -2065,6 +2065,119 @@ dialog.forensics-dialog:modal {
   gap: 4px;
 }
 
+.tinyasr-lang-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.tinyasr-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.forensics-transcript-box {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-muted);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.forensics-transcript-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.forensics-transcript-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.forensics-transcript-list {
+  max-height: 140px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-inline-end: 4px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.forensics-transcript-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.forensics-transcript-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.forensics-transcript-muted {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  margin: 0;
+}
+
+.forensics-copy-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.forensics-copy-btn {
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  height: 26px;
+  font-size: 11.5px;
+}
+
+.forensics-copy-status {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--green-ink);
+  opacity: 0;
+  transition: opacity 150ms ease;
+  white-space: nowrap;
+}
+
+.forensics-copy-status[data-state="copied"] {
+  opacity: 1;
+  color: var(--green-ink);
+}
+
+.forensics-copy-status[data-state="failed"] {
+  opacity: 1;
+  color: var(--red-ink);
+}
+
+.forensics-shot-spoken {
+  margin-top: 2px;
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
 /* Mobile compact navigation strip */
 .mobile-nav {
   display: none;

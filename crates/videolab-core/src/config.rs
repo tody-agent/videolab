@@ -8,6 +8,7 @@ pub struct AppConfig {
     pub repo_root: PathBuf,
     pub data_dir: PathBuf,
     pub bin_dir: PathBuf,
+    pub models_dir: PathBuf,
     pub db_path: PathBuf,
     pub runs_dir: PathBuf,
     pub characters_dir: PathBuf,
@@ -22,6 +23,7 @@ impl AppConfig {
         for dir in [
             &self.data_dir,
             &self.bin_dir,
+            &self.models_dir,
             self.db_path.parent().unwrap_or(&self.data_dir),
             &self.runs_dir,
             &self.characters_dir,
@@ -39,6 +41,7 @@ impl AppConfig {
         let repo_root = repo_root.as_ref().to_path_buf();
         Self {
             bin_dir: data_dir.join("bin"),
+            models_dir: data_dir.join("models").join("tinyasr"),
             db_path: data_dir.join("videolab.db"),
             runs_dir: data_dir.join("runs"),
             characters_dir: data_dir.join("characters"),
@@ -494,10 +497,15 @@ mod tests {
         cfg.ensure_dirs().unwrap();
         assert!(cfg.data_dir.is_dir());
         assert!(cfg.bin_dir.is_dir());
+        assert!(cfg.models_dir.is_dir());
         assert!(cfg.runs_dir.is_dir());
         assert!(cfg.characters_dir.is_dir());
         assert!(cfg.cache_dir.is_dir());
         assert_eq!(cfg.db_path, tmp.path().join("data").join("videolab.db"));
+        assert_eq!(
+            cfg.models_dir,
+            tmp.path().join("data").join("models").join("tinyasr")
+        );
 
         let fake_tool = cfg.bin_dir.join("videolab-fake-tool");
         fs::write(&fake_tool, b"#!/bin/sh\nexit 0\n").unwrap();

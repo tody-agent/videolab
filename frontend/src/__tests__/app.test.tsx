@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import App from '../App';
 import { normalizeVoicePreset, resolveApiUrl, subscribeRunEvents } from '../api/client';
 import { ConnectionsView } from '../components/ConnectionsView';
+import { ForensicsDetailDialog } from '../components/ForensicsDetailDialog';
 import { RecentRunsPopover } from '../components/RecentRunsPopover';
 import { ShotEditorDialog } from '../components/ShotEditorDialog';
 import { Step2Learn } from '../components/Step2Learn';
@@ -1266,4 +1267,394 @@ describe('VideoLab Cupertino 4-Step Studio', () => {
     expect(screen.getByText(/Không cần cài Python hay rea-video/i)).toBeInTheDocument();
     expect(screen.queryByText(/^rea-video$/i)).not.toBeInTheDocument();
   });
+
+  it('renders tinyasr model status card, triggers 1-click model install, and saves asr_mode in ConnectionsView', async () => {
+    let installBody: Record<string, unknown> | null = null;
+    let savedPatch: Record<string, unknown> | null = null;
+    let viInstalled = false;
+
+    const makeTinyAsrPreflight = (hasVi: boolean): PreflightResult => ({
+      ...mockPreflight,
+      tinyasr: {
+        enabled: true,
+        mode: 'parallel',
+        models_dir: '/Users/dev/Library/Application Support/VideoLab Studio/models/tinyasr',
+        core_ready: hasVi,
+        installed_languages: hasVi ? ['vi'] : [],
+        available_languages: [
+          { code: 'vi', label: 'Tiếng Việt', installed: hasVi, size_mb: 35.1 },
+          { code: 'en', label: 'Tiếng Anh', installed: false, size_mb: 33.4 },
+          { code: 'zh', label: 'Tiếng Trung', installed: false, size_mb: 37.2 },
+        ],
+      },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      mockFetchImplementation((url, init) => {
+        if (url === '/api/preflight/install-asr-models' && init?.method === 'POST') {
+          installBody = JSON.parse(String(init.body));
+          viInstalled = true;
+          return new Response(
+            JSON.stringify({
+              ...makeTinyAsrPreflight(true),
+              installed_asr_models: ['silero_vad', 'tinylid', 'vi'],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === '/api/settings' && init?.method === 'PUT') {
+          savedPatch = JSON.parse(String(init.body));
+          return new Response(
+            JSON.stringify({ ...mockSettings, ...savedPatch }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.startsWith('/api/preflight')) {
+          return new Response(JSON.stringify(makeTinyAsrPreflight(viInstalled)), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return null;
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const nav = screen.getByRole('navigation', { name: /danh mục chức năng/i });
+    await user.click(within(nav).getByRole('button', { name: /Kết nối & Tín dụng/i }));
+
+    const tinyasrTitle = await screen.findByText('tinyasr');
+    const tinyasrCard = tinyasrTitle.closest('.check-card') as HTMLElement;
+    expect(tinyasrCard).not.toBeNull();
+    const cardScope = within(tinyasrCard);
+    const pillsScope = within(cardScope.getByLabelText(/Gói ngôn ngữ tinyasr/i));
+    expect(pillsScope.getByText('VI')).toBeInTheDocument();
+    expect(pillsScope.getByText('EN')).toBeInTheDocument();
+    expect(pillsScope.getByText('ZH')).toBeInTheDocument();
+
+    const installViBtn = cardScope.getByRole('button', { name: /Tải gói VI \(~41 MB\)/i });
+    await user.click(installViBtn);
+
+    await waitFor(() => {
+      expect(installBody).toEqual({ languages: ['vi'] });
+    });
+    expect(await pillsScope.findByText(/VI ✓/i)).toBeInTheDocument();
+    expect(cardScope.queryByRole('button', { name: /Tải gói VI \(~41 MB\)/i })).not.toBeInTheDocument();
+
+    const asrModeSelect = screen.getByLabelText(/Phân tích lời thoại \(tinyasr\)/i);
+    await user.selectOptions(asrModeSelect, 'fast_offload');
+    await user.click(screen.getByRole('button', { name: /Lưu cài đặt/i }));
+
+    await waitFor(() => {
+      expect(savedPatch).not.toBeNull();
+    });
+    expect(savedPatch).toMatchObject({ asr_mode: 'fast_offload' });
+  });
+
+  it('displays early detected language and opens ForensicsDetailDialog with tinyasr transcript segments and copy button', async () => {
+    vi.spyOn(HTMLDialogElement.prototype, 'showModal').mockImplementation(function (this: HTMLDialogElement) {
+      this.setAttribute('open', '');
+    });
+    vi.spyOn(HTMLDialogElement.prototype, 'close').mockImplementation(function (this: HTMLDialogElement) {
+      this.removeAttribute('open');
+      this.dispatchEvent(new Event('close'));
+    });
+
+    const user = userEvent.setup();
+    const writeTextSpy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+
+    const transcriptReport: VideoForensicsReport = {
+      ...sampleForensicsReport,
+      audio: {
+        ...sampleForensicsReport.audio!,
+        transcript: {
+          engine: 'tinyasr',
+          status: 'ok',
+          detected_language: 'vi',
+          language_confidence: 0.94,
+          full_text: 'Serum Vitamin C giúp da sáng mịn. Dùng mỗi sáng nhé.',
+          segments: [
+            { start_sec: 0.0, end_sec: 2.5, text: 'Serum Vitamin C giúp da sáng mịn.' },
+            { start_sec: 2.6, end_sec: 4.8, text: 'Dùng mỗi sáng nhé.' },
+          ],
+          word_count: 11,
+          words_per_sec: 2.4,
+          asr_ms: 320,
+          note_vi: null,
+        },
+      },
+      shots: [
+        {
+          ...sampleForensicsReport.shots[0],
+          spoken_text: 'Serum Vitamin C giúp da sáng mịn.',
+        },
+        sampleForensicsReport.shots[1],
+      ],
+    };
+
+    const runWithTranscript = makeRunDetail({
+      active: false,
+      source_language: '',
+      source_forensics: transcriptReport,
+    });
+
+    const { rerender, container } = render(
+      <Step2Learn run={runWithTranscript} onGoToStep3={vi.fn()} onOpenLibrary={vi.fn()} />,
+    );
+
+    expect(screen.getByText(/·\s*VI\b/)).toBeInTheDocument();
+    const openBtn = screen.getByRole('button', { name: /Xem mổ xẻ & lời thoại/i });
+    await user.click(openBtn);
+
+    const dialog = container.querySelector('dialog');
+    expect(dialog).not.toBeNull();
+    const scope = within(dialog!);
+    expect(scope.getByText(/Lời thoại bóc tách \(tinyasr\)/i)).toBeInTheDocument();
+    expect(scope.getByText(/\[0\.0–2\.5s\]/)).toBeInTheDocument();
+    expect(scope.getAllByText(/Serum Vitamin C giúp da sáng mịn\./i).length).toBeGreaterThanOrEqual(2);
+    expect(scope.getByText(/94%/)).toBeInTheDocument();
+
+    const copyBtn = scope.getByRole('button', { name: /Sao chép/i });
+    await user.click(copyBtn);
+    expect(writeTextSpy).toHaveBeenCalledWith('Serum Vitamin C giúp da sáng mịn. Dùng mỗi sáng nhé.');
+    expect(await scope.findByText(/Đã sao chép/i)).toBeInTheDocument();
+
+    // Also verify muted guidance renders when model_not_installed
+    const missingModelReport: VideoForensicsReport = {
+      ...sampleForensicsReport,
+      audio: {
+        ...sampleForensicsReport.audio!,
+        transcript: {
+          engine: 'tinyasr',
+          status: 'model_not_installed',
+          detected_language: null,
+          language_confidence: null,
+          full_text: '',
+          segments: [],
+          word_count: 0,
+          words_per_sec: null,
+          asr_ms: 0,
+          note_vi: 'Chưa tải gói phân tích lời thoại cục bộ (tinyasr). Vào mục Kết nối & Tín dụng để tải mô hình.',
+        },
+      },
+    };
+    rerender(
+      <Step2Learn
+        run={makeRunDetail({ active: false, source_language: '', source_forensics: missingModelReport })}
+        onGoToStep3={vi.fn()}
+        onOpenLibrary={vi.fn()}
+      />,
+    );
+    expect(
+      scope.getByText(/Chưa tải gói phân tích lời thoại cục bộ \(tinyasr\)/i),
+    ).toBeInTheDocument();
+  });
+
+  it('renders output spoken transcript, policy warnings, and speech anomalies in RemakeCompareDialog', async () => {
+    vi.spyOn(HTMLDialogElement.prototype, 'showModal').mockImplementation(function (this: HTMLDialogElement) {
+      this.setAttribute('open', '');
+    });
+    vi.spyOn(HTMLDialogElement.prototype, 'close').mockImplementation(function (this: HTMLDialogElement) {
+      this.removeAttribute('open');
+      this.dispatchEvent(new Event('close'));
+    });
+
+    const user = userEvent.setup();
+    const comparisonWithSpeech: RemakeComparisonReport = {
+      ...sampleComparisonReport,
+      output_transcript: {
+        status: 'ok',
+        detected_language: 'en',
+        language_confidence: 0.91,
+        full_text: 'This serum cures acne permanently.',
+        script_coverage_ratio: 0.42,
+        policy_warnings_vi: ['Từ cấm: trị dứt điểm'],
+        note_vi: null,
+      },
+      shot_rows: [
+        {
+          ...sampleComparisonReport.shot_rows[0],
+          spoken_text: 'This serum cures acne',
+          spoken_match_ratio: 0.42,
+        },
+        sampleComparisonReport.shot_rows[1],
+      ],
+      anomalies: [
+        {
+          code: 'speech_language_mismatch',
+          shot_index: null,
+          severity: 'warn',
+          message_vi: "Phát hiện lời thoại bằng ngôn ngữ 'en' (độ tin cậy 91%) thay vì tiếng Việt.",
+        },
+        {
+          code: 'script_drift',
+          shot_index: 0,
+          severity: 'warn',
+          message_vi: 'Cảnh 1 có lời thoại thực tế lệch nhiều so với kịch bản dự kiến.',
+        },
+      ],
+    };
+
+    const { container } = render(
+      <Step4AuditExport
+        run={makeRunDetail({ forensics_comparison: comparisonWithSpeech })}
+        exporting={false}
+        exportResult={null}
+        onExport={vi.fn()}
+        onJumpToShot={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /Đối chiếu với video mẫu/i }));
+    const dialog = container.querySelector('dialog');
+    expect(dialog).not.toBeNull();
+    const scope = within(dialog!);
+
+    expect(scope.getByText(/Lời thoại thực tế trong thành phẩm \(tinyasr\)/i)).toBeInTheDocument();
+    expect(scope.getByText(/Lệch ngôn ngữ thoại/i)).toBeInTheDocument();
+    expect(scope.getByText(/Lệch lời thoại dự kiến/i)).toBeInTheDocument();
+    expect(scope.getAllByText(/42%/).length).toBeGreaterThanOrEqual(1);
+    expect(scope.getByText(/Từ cấm: trị dứt điểm/i)).toBeInTheDocument();
+    expect(scope.getByText(/This serum cures acne permanently\./i)).toBeInTheDocument();
+  });
+
+  it('updates tinyasr disabled label immediately after saving asr_mode off and back without preflight refresh', async () => {
+    let preflightCalls = 0;
+    const basePreflight: PreflightResult = {
+      ...mockPreflight,
+      tinyasr: {
+        enabled: true,
+        mode: 'parallel',
+        models_dir: '/models/tinyasr',
+        core_ready: true,
+        installed_languages: ['vi'],
+        available_languages: [
+          { code: 'vi', label: 'Tiếng Việt', installed: true, size_mb: 35.1 },
+          { code: 'en', label: 'Tiếng Anh', installed: false, size_mb: 33.4 },
+          { code: 'zh', label: 'Tiếng Trung', installed: false, size_mb: 37.2 },
+        ],
+      },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      mockFetchImplementation((url, init) => {
+        if (url === '/api/settings' && init?.method === 'PUT') {
+          const patch = JSON.parse(String(init.body));
+          return new Response(
+            JSON.stringify({ ...mockSettings, ...patch }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.startsWith('/api/preflight')) {
+          preflightCalls += 1;
+          return new Response(JSON.stringify(basePreflight), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return null;
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const nav = screen.getByRole('navigation', { name: /danh mục chức năng/i });
+    await user.click(within(nav).getByRole('button', { name: /Kết nối & Tín dụng/i }));
+
+    const tinyasrCard = (await screen.findByText('tinyasr')).closest('.check-card') as HTMLElement;
+    const cardScope = within(tinyasrCard);
+    expect(cardScope.queryByText(/Đang tắt/i)).not.toBeInTheDocument();
+    const callsBeforeSave = preflightCalls;
+
+    const asrModeSelect = screen.getByLabelText(/Phân tích lời thoại \(tinyasr\)/i);
+    await user.selectOptions(asrModeSelect, 'off');
+    await user.click(screen.getByRole('button', { name: /Lưu cài đặt/i }));
+
+    expect(await cardScope.findByText(/Đang tắt/i)).toBeInTheDocument();
+    expect(preflightCalls).toBe(callsBeforeSave);
+
+    await user.selectOptions(asrModeSelect, 'parallel');
+    await user.click(screen.getByRole('button', { name: /Lưu cài đặt/i }));
+
+    await waitFor(() => {
+      expect(cardScope.queryByText(/Đang tắt/i)).not.toBeInTheDocument();
+    });
+    expect(preflightCalls).toBe(callsBeforeSave);
+  });
+
+  it('ignores pending clipboard writeText resolution after switching report or unmounting ForensicsDetailDialog', async () => {
+    vi.spyOn(HTMLDialogElement.prototype, 'showModal').mockImplementation(function (this: HTMLDialogElement) {
+      this.setAttribute('open', '');
+    });
+    vi.spyOn(HTMLDialogElement.prototype, 'close').mockImplementation(function (this: HTMLDialogElement) {
+      this.removeAttribute('open');
+      this.dispatchEvent(new Event('close'));
+    });
+
+    const user = userEvent.setup();
+    let resolveFirst!: () => void;
+    let resolveSecond!: () => void;
+    const writeTextSpy = vi
+      .spyOn(navigator.clipboard, 'writeText')
+      .mockImplementationOnce(() => new Promise<void>((res) => { resolveFirst = res; }))
+      .mockImplementationOnce(() => new Promise<void>((res) => { resolveSecond = res; }));
+
+    const setTimeoutSpy = vi.spyOn(window, 'setTimeout');
+
+    const makeReportWithText = (text: string): VideoForensicsReport => ({
+      ...sampleForensicsReport,
+      audio: {
+        ...sampleForensicsReport.audio!,
+        transcript: {
+          engine: 'tinyasr',
+          status: 'ok',
+          detected_language: 'vi',
+          language_confidence: 0.95,
+          full_text: text,
+          segments: [{ start_sec: 0, end_sec: 2.0, text }],
+          word_count: 4,
+          words_per_sec: 2.0,
+          asr_ms: 200,
+          note_vi: null,
+        },
+      },
+    });
+
+    const report1 = makeReportWithText('Lời thoại video thứ nhất.');
+    const report2 = makeReportWithText('Lời thoại video thứ hai.');
+
+    const { rerender, unmount, container } = render(
+      <ForensicsDetailDialog report={report1} title="Mổ xẻ 1" onClose={vi.fn()} />,
+    );
+
+    const dialog = container.querySelector('dialog')!;
+    const scope = within(dialog);
+    await user.click(scope.getByRole('button', { name: /Sao chép/i }));
+    expect(writeTextSpy).toHaveBeenCalledTimes(1);
+
+    // Switch report while first clipboard write is still pending
+    rerender(<ForensicsDetailDialog report={report2} title="Mổ xẻ 2" onClose={vi.fn()} />);
+    resolveFirst();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(scope.queryByText(/Đã sao chép/i)).not.toBeInTheDocument();
+    expect(setTimeoutSpy.mock.calls.filter(([, ms]) => ms === 2200)).toHaveLength(0);
+
+    // Click copy on report2 and unmount while second write is still pending
+    await user.click(scope.getByRole('button', { name: /Sao chép/i }));
+    expect(writeTextSpy).toHaveBeenCalledTimes(2);
+    unmount();
+    resolveSecond();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(setTimeoutSpy.mock.calls.filter(([, ms]) => ms === 2200)).toHaveLength(0);
+  });
 });
+

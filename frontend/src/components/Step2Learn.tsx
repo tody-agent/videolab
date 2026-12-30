@@ -46,6 +46,13 @@ export function Step2Learn({ run, onGoToStep3, onOpenLibrary }: Step2LearnProps)
       ? 'pill-green'
       : 'pill-tint';
 
+  const detectedLang = (
+    run.source_language ||
+    run.source_forensics?.audio?.transcript?.detected_language ||
+    ''
+  ).trim();
+  const hasTranscriptOk = run.source_forensics?.audio?.transcript?.status === 'ok';
+
   return (
     <section className="step2-wrap" aria-label="Học và lập kịch bản song song">
       <div className="status-ribbon">
@@ -99,7 +106,7 @@ export function Step2Learn({ run, onGoToStep3, onOpenLibrary }: Step2LearnProps)
             <span style={{ fontSize: 12.5, fontWeight: 600 }}>Video mẫu đang học</span>
             <span className="mono tabular-nums" style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>
               {run.source_duration_sec > 0 ? `${Math.round(run.source_duration_sec)}s` : '—'}
-              {run.source_language ? ` · ${run.source_language.toUpperCase()}` : ''}
+              {detectedLang ? ` · ${detectedLang.toUpperCase()}` : ''}
             </span>
           </div>
 
@@ -197,14 +204,20 @@ export function Step2Learn({ run, onGoToStep3, onOpenLibrary }: Step2LearnProps)
                 disabled={!run.source_forensics}
                 title={
                   run.source_forensics
-                    ? 'Xem báo cáo mổ xẻ chi tiết video mẫu'
+                    ? hasTranscriptOk
+                      ? 'Xem báo cáo mổ xẻ và lời thoại bóc tách từ video mẫu'
+                      : 'Xem báo cáo mổ xẻ chi tiết video mẫu'
                     : run.active
                       ? 'Đang đo thông số kỹ thuật...'
                       : 'Chưa có dữ liệu mổ xẻ cho lượt chạy này'
                 }
                 onClick={() => setShowForensics(true)}
               >
-                {run.active && !run.source_forensics ? 'Đang đo thông số...' : 'Xem mổ xẻ chi tiết'}
+                {run.active && !run.source_forensics
+                  ? 'Đang đo thông số...'
+                  : hasTranscriptOk
+                    ? 'Xem mổ xẻ & lời thoại'
+                    : 'Xem mổ xẻ chi tiết'}
               </button>
               <button
                 type="button"

@@ -710,6 +710,7 @@ mod tests {
             has_speech: true,
             rms_dbfs: Some(-18.0),
             peak_frame_sec: peak,
+            spoken_text: None,
         }
     }
 

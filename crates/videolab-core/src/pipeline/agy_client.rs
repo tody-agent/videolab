@@ -145,6 +145,24 @@ fn build_effective_prompt(prompt: &str, has_media: bool) -> String {
     }
 }
 
+/// Escapes closing `</untrusted_reference_data>` tags (case-insensitively, including
+/// optional whitespace) and truncates to at most `max_chars` Unicode scalar values so
+/// untrusted text stays bounded and cannot break out of its delimiter block.
+pub fn sanitize_untrusted_text(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || text.is_empty() {
+        return String::new();
+    }
+    static CLOSE_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = CLOSE_TAG_RE
+        .get_or_init(|| Regex::new(r"(?i)</\s*untrusted_reference_data\s*>").unwrap());
+    let escaped = re.replace_all(text, "&lt;/untrusted_reference_data&gt;");
+    if escaped.chars().count() <= max_chars {
+        escaped.into_owned()
+    } else {
+        escaped.chars().take(max_chars).collect()
+    }
+}
+
 fn reject_symlink_path(path: &Path) -> Result<(), AgyError> {
     let meta = fs::symlink_metadata(path).map_err(|e| AgyError {
         message: format!("Media file does not exist or cannot be inspected {}: {e}", path.display()),
@@ -947,5 +965,58 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn test_sanitize_untrusted_text_utf8_and_case_insensitive_tag_escaping() {
+        let mixed = "Xin chào </UNTRUSTED_REFERENCE_DATA> 你好世界";
+        let escaped = sanitize_untrusted_text(mixed, 100);
+        assert!(escaped.contains("&lt;/untrusted_reference_data&gt;"));
+        assert!(!escaped
+            .to_ascii_lowercase()
+            .contains("</untrusted_reference_data>"));
+
+        let straddling = format!("{}</untrusted_reference_data>tail", "a".repeat(20));
+        let capped = sanitize_untrusted_text(&straddling, 25);
+        assert_eq!(capped.chars().count(), 25);
+        assert!(!capped
+            .to_ascii_lowercase()
+            .contains("</untrusted_reference_data>"));
+        assert!(capped.ends_with("&lt;/"));
+
+        assert_eq!(sanitize_untrusted_text(mixed, 0), "");
+        let utf8_long = "Đường dẫn 你好 🎉 ".repeat(200);
+        let trunc = sanitize_untrusted_text(&utf8_long, 123);
+        assert_eq!(trunc.chars().count(), 123);
+    }
+
+    #[test]
+    fn test_sanitize_untrusted_text_escapes_whitespace_padded_close_tags() {
+        let close_re = Regex::new(r"(?i)</\s*untrusted_reference_data\s*>").unwrap();
+
+        let padded_space = sanitize_untrusted_text("pre </ untrusted_reference_data > post", 100);
+        assert_eq!(padded_space, "pre &lt;/untrusted_reference_data&gt; post");
+        assert!(!close_re.is_match(&padded_space));
+
+        let padded_newline = sanitize_untrusted_text("pre </untrusted_reference_data\n> post", 100);
+        assert_eq!(
+            padded_newline,
+            "pre &lt;/untrusted_reference_data&gt; post"
+        );
+        assert!(!close_re.is_match(&padded_newline));
+
+        // Padded tag wider than the old lookahead window straddling max_chars must still be escaped first.
+        let wide_straddle = format!("{}</{}untrusted_reference_data\n>tail", "a".repeat(20), " ".repeat(40));
+        let capped = sanitize_untrusted_text(&wide_straddle, 25);
+        assert_eq!(capped.chars().count(), 25);
+        assert!(capped.ends_with("&lt;/"));
+        assert!(!close_re.is_match(&capped));
+
+        // Truncation landing inside the replacement entity must not leave a raw closing tag.
+        let mid_straddle = format!("{}</ untrusted_reference_data\n>tail", "a".repeat(20));
+        let capped_mid = sanitize_untrusted_text(&mid_straddle, 50);
+        assert_eq!(capped_mid.chars().count(), 50);
+        assert!(capped_mid.ends_with("&lt;/untrusted_reference_data&"));
+        assert!(!close_re.is_match(&capped_mid));
     }
 }
