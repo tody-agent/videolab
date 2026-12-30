@@ -16,6 +16,7 @@ pub const AUDIO_SAMPLE_RATE: u32 = 22_050;
 
 const MAX_FFPROBE_STDOUT_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+const MAX_STREAM_FRAMES: usize = (MAX_ANALYSIS_SEC * MAX_STREAM_FPS) as usize;
 const MAX_AUDIO_PCM_BYTES: usize = (MAX_ANALYSIS_SEC as usize) * (AUDIO_SAMPLE_RATE as usize) * 4;
 const CLIP_RMS_MAX_SEC: f64 = 30.0;
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -161,26 +162,55 @@ impl WatchedChild {
         if kill {
             self.kill_now();
         }
-        self.cancel_tx.take();
-        if let Some(handle) = self.watchdog.take() {
-            let _ = handle.join();
-        }
+
+        // Keep the watchdog armed until the child has actually exited and stderr has drained,
+        // so a process that hits stdout EOF and then hangs cannot bypass the timeout in finish().
+        let mut wait_err: Option<String> = None;
+        let status = loop {
+            let step = (|| -> Result<Option<ExitStatus>, String> {
+                let mut guard = self
+                    .child_slot
+                    .lock()
+                    .map_err(|_| format!("child mutex poisoned for {}", self.label))?;
+                let child = guard
+                    .as_mut()
+                    .ok_or_else(|| format!("child process missing for {}", self.label))?;
+                let st = child
+                    .try_wait()
+                    .map_err(|e| format!("failed to poll {}: {e}", self.label))?;
+                if st.is_some() {
+                    // Remove the reaped Child so the watchdog cannot interact with it further.
+                    let _ = guard.take();
+                }
+                Ok(st)
+            })();
+            match step {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(err) => {
+                    wait_err = Some(err);
+                    break None;
+                }
+            }
+        };
+
         let stderr_text = self
             .stderr_thread
             .take()
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
-        let mut child = self
-            .child_slot
-            .lock()
-            .map_err(|_| format!("child mutex poisoned for {}", self.label))?
-            .take()
-            .ok_or_else(|| format!("child process missing for {}", self.label))?;
-        let status = child
-            .wait()
-            .map_err(|e| format!("failed to wait on {}: {e}", self.label))?;
+
+        self.cancel_tx.take();
+        if let Some(handle) = self.watchdog.take() {
+            let _ = handle.join();
+        }
         self.reaped = true;
-        Ok((status, stderr_text))
+
+        match (status, wait_err) {
+            (Some(st), _) => Ok((st, stderr_text)),
+            (None, Some(err)) => Err(err),
+            (None, None) => Err(format!("failed to reap {}", self.label)),
+        }
     }
 
     fn finish(mut self) -> Result<(ExitStatus, String), String> {
@@ -449,6 +479,13 @@ fn read_frame_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<ReadF
     Ok(ReadFrameOutcome::Complete)
 }
 
+fn compute_max_frames(stream_fps: f64) -> usize {
+    if !stream_fps.is_finite() || stream_fps <= 0.0 {
+        return 1;
+    }
+    ((MAX_ANALYSIS_SEC * stream_fps).ceil() as usize).clamp(1, MAX_STREAM_FRAMES)
+}
+
 pub fn stream_video_frames_320_sync<F>(
     path: &Path,
     probe: &MediaProbe,
@@ -466,7 +503,7 @@ where
     } else {
         MAX_STREAM_FPS
     };
-    let max_frames = (MAX_ANALYSIS_SEC * stream_fps).ceil() as usize + 2;
+    let max_frames = compute_max_frames(stream_fps);
     let frame_len = (target_w as usize)
         .checked_mul(target_h as usize)
         .and_then(|px| px.checked_mul(3))
@@ -915,6 +952,47 @@ mod tests {
         assert_eq!(
             report.production_guess.kind,
             crate::models::ProductionKind::CodeGraphic
+        );
+    }
+
+    #[test]
+    fn test_compute_max_frames_enforces_2160_cap() {
+        assert_eq!(MAX_STREAM_FRAMES, 2_160);
+        assert_eq!(compute_max_frames(12.0), 2_160);
+        assert_eq!(compute_max_frames(24.0), 2_160);
+        assert_eq!(compute_max_frames(1.0), 180);
+        assert_eq!(compute_max_frames(0.0), 1);
+        assert_eq!(compute_max_frames(f64::NAN), 1);
+        assert_eq!(compute_max_frames(f64::INFINITY), 1);
+        assert!(compute_max_frames(11.99) <= 2_160);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_watched_child_finish_kills_process_hanging_after_stdout_eof() {
+        // Close stdout immediately (simulating EOF), keep stderr open via exec, and sleep past timeout.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec 1>&-; exec sleep 10"]);
+        let mut watched =
+            WatchedChild::spawn("sh-hang", &mut cmd, Duration::from_millis(150)).unwrap();
+        let mut stdout = watched.take_stdout().unwrap();
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).unwrap();
+        assert!(out.is_empty());
+        drop(stdout);
+
+        let start = std::time::Instant::now();
+        let res = watched.finish();
+        let elapsed = start.elapsed();
+
+        let err = res.expect_err("expected finish() to time out and kill hanging child");
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error message, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "finish() blocked past timeout: {elapsed:?}"
         );
     }
 }
