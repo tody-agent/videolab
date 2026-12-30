@@ -451,6 +451,8 @@ fn compare_against_report(
             rms_dbfs: rms,
             status,
             note_vi: notes.join(" "),
+            spoken_text: None,
+            spoken_match_ratio: None,
         });
     }
 
@@ -496,6 +498,7 @@ fn compare_against_report(
         output_speech_ratio: output.audio.as_ref().map(|a| a.speech_ratio),
         shot_rows,
         anomalies,
+        output_transcript: None,
     }
 }
 
@@ -646,6 +649,8 @@ fn compare_against_planned(
             rms_dbfs: rms,
             status,
             note_vi: notes.join(" "),
+            spoken_text: None,
+            spoken_match_ratio: None,
         });
     }
 
@@ -690,6 +695,7 @@ fn compare_against_planned(
         output_speech_ratio: output.audio.as_ref().map(|a| a.speech_ratio),
         shot_rows,
         anomalies,
+        output_transcript: None,
     }
 }
 
@@ -778,6 +784,7 @@ mod tests {
             has_speech,
             rms_dbfs,
             peak_frame_sec: (start_sec + end_sec) * 0.5,
+            spoken_text: None,
         }
     }
 
@@ -856,6 +863,7 @@ mod tests {
             beat_times_sec: Vec::new(),
             beat_sync_ratio: None,
             sfx_hits: Vec::new(),
+            transcript: None,
         };
         let out_audio = AudioForensics {
             duration_sec: 3.0,
@@ -869,6 +877,7 @@ mod tests {
             beat_times_sec: Vec::new(),
             beat_sync_ratio: None,
             sfx_hits: Vec::new(),
+            transcript: None,
         };
         let src = make_report(
             vec![
@@ -892,12 +901,14 @@ mod tests {
                 duration_sec: 1.5,
                 camera_angle: "push in".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
             PlannedShotRef {
                 shot_index: 1,
                 duration_sec: 1.5,
                 camera_angle: "static".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
         ];
         let raw_rms = [Some(-58.0), Some(-22.0)];
@@ -961,6 +972,7 @@ mod tests {
             beat_times_sec: vec![0.5, 1.0, 1.5],
             beat_sync_ratio: Some(0.8),
             sfx_hits: Vec::new(),
+            transcript: None,
         };
         let out = make_report(
             vec![
@@ -976,12 +988,14 @@ mod tests {
                 duration_sec: 1.5,
                 camera_angle: "đẩy vào chậm".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
             PlannedShotRef {
                 shot_index: 1,
                 duration_sec: 1.5,
                 camera_angle: "lia trái".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
         ];
         // With bgm_enabled and missing raw RMS for shot 0, must NOT fall back to masked -20 dBFS.
@@ -1022,6 +1036,7 @@ mod tests {
             beat_times_sec: Vec::new(),
             beat_sync_ratio: None,
             sfx_hits: Vec::new(),
+            transcript: None,
         };
         let src = make_report(
             vec![
@@ -1090,12 +1105,14 @@ mod tests {
                 duration_sec: 1.5,
                 camera_angle: "push in".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
             PlannedShotRef {
                 shot_index: 1,
                 duration_sec: 1.5,
                 camera_angle: "push in".to_string(),
                 has_script: false,
+                script_vi: String::new(),
             },
         ];
         let planned_out = make_report(out.shots[..2].to_vec(), true, src.audio.clone());
@@ -1134,6 +1151,7 @@ mod tests {
             beat_times_sec: Vec::new(),
             beat_sync_ratio: None,
             sfx_hits: Vec::new(),
+            transcript: None,
         };
         let two_src = make_report(
             vec![
@@ -1157,12 +1175,14 @@ mod tests {
                 duration_sec: 1.5,
                 camera_angle: "static".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
             PlannedShotRef {
                 shot_index: 1,
                 duration_sec: 1.5,
                 camera_angle: "static".to_string(),
                 has_script: true,
+                script_vi: String::new(),
             },
         ];
 

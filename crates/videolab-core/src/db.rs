@@ -1730,6 +1730,7 @@ mod tests {
                 has_speech: false,
                 rms_dbfs: None,
                 peak_frame_sec: duration_sec * 0.5,
+                spoken_text: None,
             }],
             avg_shot_sec: duration_sec,
             transition_counts,
@@ -1761,6 +1762,7 @@ mod tests {
             output_speech_ratio: None,
             shot_rows: Vec::new(),
             anomalies: Vec::new(),
+            output_transcript: None,
         }
     }
 

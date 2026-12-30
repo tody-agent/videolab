@@ -654,6 +654,7 @@ mod tests {
                     message_vi: "Chuyển động máy quay cảnh 3 khác video mẫu.".to_string(),
                 },
             ],
+            output_transcript: None,
         };
 
         let ctx = format_comparison_context_for_prompt(&comparison);

@@ -768,6 +768,7 @@ pub fn analyze_audio_pcm(
             beat_times_sec: Vec::new(),
             beat_sync_ratio: None,
             sfx_hits: Vec::new(),
+            transcript: None,
         };
     }
 
@@ -823,6 +824,7 @@ pub fn analyze_audio_pcm(
             beat_times_sec: Vec::new(),
             beat_sync_ratio: None,
             sfx_hits: Vec::new(),
+            transcript: None,
         };
     }
 
@@ -847,6 +849,7 @@ pub fn analyze_audio_pcm(
         beat_times_sec,
         beat_sync_ratio,
         sfx_hits,
+        transcript: None,
     }
 }
 

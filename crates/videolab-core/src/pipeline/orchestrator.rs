@@ -2594,6 +2594,7 @@ impl PipelineOrchestrator {
                 duration_sec: s.duration_sec,
                 camera_angle: s.camera_angle.clone(),
                 has_script: !s.script_vi.trim().is_empty(),
+                script_vi: String::new(),
             })
             .collect();
         let target = if !skipped_ingest {
@@ -2946,6 +2947,7 @@ mod tests {
             output_speech_ratio: None,
             shot_rows: Vec::new(),
             anomalies: Vec::new(),
+            output_transcript: None,
         };
         db.update_run(
             &rec.id,

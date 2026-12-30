@@ -4358,10 +4358,14 @@ dependencies = [
 name = "videolab-forensics"
 version = "0.2.2"
 dependencies = [
+ "flate2",
+ "hex",
  "rustfft",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
+ "tinyasr",
  "which",
 ]
 

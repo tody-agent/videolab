@@ -518,6 +518,7 @@ mod tests {
             has_speech: false,
             rms_dbfs: None,
             peak_frame_sec: start + duration_sec * 0.5,
+            spoken_text: None,
         }
     }
 
