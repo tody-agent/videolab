@@ -1,9 +1,9 @@
 use crate::config::AppConfig;
 use crate::db::{Database, INTERRUPTED_STATUSES};
 use crate::models::{
-    new_id, utc_now_iso, validate_character_mode, validate_run_mode, validate_video_model,
-    AppSettings, CharacterProfile, CreateRunRequest, ExportRequest, PatchQaRuleRequest,
-    RegenerateShotRequest, RunEvent, RunRecord, ShotSpec,
+    new_id, utc_now_iso, validate_asr_mode, validate_character_mode, validate_run_mode,
+    validate_video_model, AppSettings, CharacterProfile, CreateRunRequest, ExportRequest,
+    PatchQaRuleRequest, RegenerateShotRequest, RunEvent, RunRecord, ShotSpec,
 };
 use crate::pipeline::{
     agy_client::AgyClient,
@@ -514,6 +514,10 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/health", get(handle_health))
         .route("/api/preflight", get(handle_preflight))
         .route("/api/preflight/install-tools", post(handle_install_tools))
+        .route(
+            "/api/preflight/install-asr-models",
+            post(handle_install_asr_models),
+        )
         .route("/api/preflight/gflow-login", post(handle_gflow_login))
         .route("/api/settings", get(handle_get_settings).put(handle_put_settings))
         .route("/api/characters", get(handle_list_characters).post(handle_create_character))
@@ -560,6 +564,28 @@ struct PreflightQuery {
     refresh: Option<bool>,
 }
 
+fn attach_tinyasr_preflight(
+    result: &mut serde_json::Value,
+    models_dir: &Path,
+    settings: &AppSettings,
+) {
+    let status = videolab_forensics::asr::inspect_asr_models(models_dir);
+    let enabled = settings.asr_mode != "off";
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert(
+            "tinyasr".into(),
+            serde_json::json!({
+                "enabled": enabled,
+                "mode": settings.asr_mode,
+                "models_dir": status.models_dir,
+                "core_ready": status.core_ready,
+                "installed_languages": status.installed_languages,
+                "available_languages": status.available_languages,
+            }),
+        );
+    }
+}
+
 async fn handle_preflight(
     State(state): State<AppState>,
     Query(q): Query<PreflightQuery>,
@@ -581,6 +607,7 @@ async fn handle_preflight(
         .gflow
         .preflight_check(&target_profile, force_refresh)
         .await;
+    attach_tinyasr_preflight(&mut result, &state.config.models_dir, &settings);
     if let Some(obj) = result.as_object_mut() {
         obj.insert(
             "settings".into(),
@@ -604,6 +631,7 @@ async fn handle_install_tools(
         .gflow
         .preflight_check(&settings.default_profile, true)
         .await;
+    attach_tinyasr_preflight(&mut result, &state.config.models_dir, &settings);
     if let Some(obj) = result.as_object_mut() {
         obj.insert(
             "settings".into(),
@@ -611,6 +639,66 @@ async fn handle_install_tools(
         );
         obj.insert(
             "installed_tools".into(),
+            serde_json::to_value(&installed).unwrap_or_else(|_| serde_json::json!([])),
+        );
+    }
+    Ok(Json(result))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct InstallAsrModelsBody {
+    #[serde(default)]
+    languages: Option<Vec<String>>,
+}
+
+async fn handle_install_asr_models(
+    State(state): State<AppState>,
+    req: Request<Body>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| ApiError::bad_request("Không thể đọc dữ liệu yêu cầu."))?;
+    let parsed: InstallAsrModelsBody = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        InstallAsrModelsBody::default()
+    } else {
+        serde_json::from_slice(&bytes)
+            .map_err(|_| ApiError::bad_request("JSON không hợp lệ."))?
+    };
+    let requested: Vec<String> = match parsed.languages {
+        Some(list) if !list.is_empty() => list,
+        _ => vec!["vi".to_string()],
+    };
+    for raw in &requested {
+        let trimmed = raw.trim();
+        if videolab_forensics::asr::model_spec_for_language(trimmed).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "Ngôn ngữ ASR không được hỗ trợ: '{trimmed}' (chỉ hỗ trợ vi, en, zh)."
+            )));
+        }
+    }
+
+    let installed = crate::pipeline::tool_installer::install_asr_models(
+        &state.config.models_dir,
+        &requested,
+    )
+    .await
+    .map_err(ApiError::internal)?;
+    state.orchestrator.gflow.clear_preflight_cache();
+
+    let settings = state.db.get_settings().map_err(ApiError::internal)?;
+    let mut result = state
+        .orchestrator
+        .gflow
+        .preflight_check(&settings.default_profile, true)
+        .await;
+    attach_tinyasr_preflight(&mut result, &state.config.models_dir, &settings);
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert(
+            "settings".into(),
+            serde_json::to_value(&settings).unwrap_or(serde_json::Value::Null),
+        );
+        obj.insert(
+            "installed_asr_models".into(),
             serde_json::to_value(&installed).unwrap_or_else(|_| serde_json::json!([])),
         );
     }
@@ -705,8 +793,11 @@ async fn handle_put_settings(
         serde_json::from_value(merged).map_err(|e| ApiError::unprocessable(e.to_string()))?;
     if !validate_video_model(&updated.default_video_model)
         || !validate_run_mode(&updated.default_run_mode)
+        || !validate_asr_mode(&updated.asr_mode)
     {
-        return Err(ApiError::unprocessable("Giá trị video_model hoặc run_mode không hợp lệ."));
+        return Err(ApiError::unprocessable(
+            "Giá trị video_model, run_mode hoặc asr_mode không hợp lệ.",
+        ));
     }
     let saved = state
         .db
@@ -2000,5 +2091,145 @@ mod tests {
             media_err.detail,
             "File video không hợp lệ hoặc không có luồng hình."
         );
+    }
+
+    #[tokio::test]
+    async fn test_preflight_exposes_tinyasr_and_validates_install_and_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = load_config(Some(tmp.path()));
+        let state = build_app_state(cfg.clone()).unwrap();
+        let app = create_router(state.clone());
+
+        let base_pf = state.orchestrator.gflow.preflight_check("default", false).await;
+
+        let t0 = Instant::now();
+        let pf_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/preflight")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(pf_resp.status(), StatusCode::OK);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "GET /api/preflight took {:?}, expected < 50ms",
+            elapsed
+        );
+        let pf_bytes = pf_resp.into_body().collect().await.unwrap().to_bytes();
+        let pf_json: serde_json::Value = serde_json::from_slice(&pf_bytes).unwrap();
+        assert_eq!(pf_json["ready"], base_pf["ready"]);
+        assert_eq!(pf_json["tinyasr"]["enabled"], serde_json::json!(true));
+        assert_eq!(pf_json["tinyasr"]["mode"], serde_json::json!("parallel"));
+        assert_eq!(
+            pf_json["tinyasr"]["models_dir"],
+            serde_json::json!(cfg.models_dir.display().to_string())
+        );
+        assert_eq!(pf_json["tinyasr"]["core_ready"], serde_json::json!(false));
+        assert_eq!(
+            pf_json["tinyasr"]["installed_languages"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            pf_json["tinyasr"]["available_languages"]
+                .as_array()
+                .map(Vec::len),
+            Some(3)
+        );
+
+        let bad_lang_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/preflight/install-asr-models")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"languages":["jp"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_lang_resp.status(), StatusCode::BAD_REQUEST);
+
+        let ok_settings_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"asr_mode":"fast_offload"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_settings_resp.status(), StatusCode::OK);
+        let s_bytes = ok_settings_resp.into_body().collect().await.unwrap().to_bytes();
+        let s_json: serde_json::Value = serde_json::from_slice(&s_bytes).unwrap();
+        assert_eq!(s_json["asr_mode"], serde_json::json!("fast_offload"));
+        assert_eq!(state.db.get_settings().unwrap().asr_mode, "fast_offload");
+
+        let pf_after_fast = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/preflight")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let pf_after_bytes = pf_after_fast.into_body().collect().await.unwrap().to_bytes();
+        let pf_after_json: serde_json::Value = serde_json::from_slice(&pf_after_bytes).unwrap();
+        assert_eq!(
+            pf_after_json["tinyasr"]["mode"],
+            serde_json::json!("fast_offload")
+        );
+        assert_eq!(pf_after_json["tinyasr"]["enabled"], serde_json::json!(true));
+
+        let off_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"asr_mode":"off"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(off_resp.status(), StatusCode::OK);
+        let pf_off = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/preflight")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let pf_off_bytes = pf_off.into_body().collect().await.unwrap().to_bytes();
+        let pf_off_json: serde_json::Value = serde_json::from_slice(&pf_off_bytes).unwrap();
+        assert_eq!(pf_off_json["tinyasr"]["mode"], serde_json::json!("off"));
+        assert_eq!(pf_off_json["tinyasr"]["enabled"], serde_json::json!(false));
+
+        let bad_settings_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"asr_mode":"turbo"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_settings_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
