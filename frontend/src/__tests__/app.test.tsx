@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import App from '../App';
 import { normalizeVoicePreset, resolveApiUrl, subscribeRunEvents } from '../api/client';
 import { ConnectionsView } from '../components/ConnectionsView';
+import { ForensicsDetailDialog } from '../components/ForensicsDetailDialog';
 import { RecentRunsPopover } from '../components/RecentRunsPopover';
 import { ShotEditorDialog } from '../components/ShotEditorDialog';
 import { Step2Learn } from '../components/Step2Learn';
@@ -1518,6 +1519,142 @@ describe('VideoLab Cupertino 4-Step Studio', () => {
     expect(scope.getAllByText(/42%/).length).toBeGreaterThanOrEqual(1);
     expect(scope.getByText(/Từ cấm: trị dứt điểm/i)).toBeInTheDocument();
     expect(scope.getByText(/This serum cures acne permanently\./i)).toBeInTheDocument();
+  });
+
+  it('updates tinyasr disabled label immediately after saving asr_mode off and back without preflight refresh', async () => {
+    let preflightCalls = 0;
+    const basePreflight: PreflightResult = {
+      ...mockPreflight,
+      tinyasr: {
+        enabled: true,
+        mode: 'parallel',
+        models_dir: '/models/tinyasr',
+        core_ready: true,
+        installed_languages: ['vi'],
+        available_languages: [
+          { code: 'vi', label: 'Tiếng Việt', installed: true, size_mb: 35.1 },
+          { code: 'en', label: 'Tiếng Anh', installed: false, size_mb: 33.4 },
+          { code: 'zh', label: 'Tiếng Trung', installed: false, size_mb: 37.2 },
+        ],
+      },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      mockFetchImplementation((url, init) => {
+        if (url === '/api/settings' && init?.method === 'PUT') {
+          const patch = JSON.parse(String(init.body));
+          return new Response(
+            JSON.stringify({ ...mockSettings, ...patch }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.startsWith('/api/preflight')) {
+          preflightCalls += 1;
+          return new Response(JSON.stringify(basePreflight), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return null;
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const nav = screen.getByRole('navigation', { name: /danh mục chức năng/i });
+    await user.click(within(nav).getByRole('button', { name: /Kết nối & Tín dụng/i }));
+
+    const tinyasrCard = (await screen.findByText('tinyasr')).closest('.check-card') as HTMLElement;
+    const cardScope = within(tinyasrCard);
+    expect(cardScope.queryByText(/Đang tắt/i)).not.toBeInTheDocument();
+    const callsBeforeSave = preflightCalls;
+
+    const asrModeSelect = screen.getByLabelText(/Phân tích lời thoại \(tinyasr\)/i);
+    await user.selectOptions(asrModeSelect, 'off');
+    await user.click(screen.getByRole('button', { name: /Lưu cài đặt/i }));
+
+    expect(await cardScope.findByText(/Đang tắt/i)).toBeInTheDocument();
+    expect(preflightCalls).toBe(callsBeforeSave);
+
+    await user.selectOptions(asrModeSelect, 'parallel');
+    await user.click(screen.getByRole('button', { name: /Lưu cài đặt/i }));
+
+    await waitFor(() => {
+      expect(cardScope.queryByText(/Đang tắt/i)).not.toBeInTheDocument();
+    });
+    expect(preflightCalls).toBe(callsBeforeSave);
+  });
+
+  it('ignores pending clipboard writeText resolution after switching report or unmounting ForensicsDetailDialog', async () => {
+    vi.spyOn(HTMLDialogElement.prototype, 'showModal').mockImplementation(function (this: HTMLDialogElement) {
+      this.setAttribute('open', '');
+    });
+    vi.spyOn(HTMLDialogElement.prototype, 'close').mockImplementation(function (this: HTMLDialogElement) {
+      this.removeAttribute('open');
+      this.dispatchEvent(new Event('close'));
+    });
+
+    const user = userEvent.setup();
+    let resolveFirst!: () => void;
+    let resolveSecond!: () => void;
+    const writeTextSpy = vi
+      .spyOn(navigator.clipboard, 'writeText')
+      .mockImplementationOnce(() => new Promise<void>((res) => { resolveFirst = res; }))
+      .mockImplementationOnce(() => new Promise<void>((res) => { resolveSecond = res; }));
+
+    const setTimeoutSpy = vi.spyOn(window, 'setTimeout');
+
+    const makeReportWithText = (text: string): VideoForensicsReport => ({
+      ...sampleForensicsReport,
+      audio: {
+        ...sampleForensicsReport.audio!,
+        transcript: {
+          engine: 'tinyasr',
+          status: 'ok',
+          detected_language: 'vi',
+          language_confidence: 0.95,
+          full_text: text,
+          segments: [{ start_sec: 0, end_sec: 2.0, text }],
+          word_count: 4,
+          words_per_sec: 2.0,
+          asr_ms: 200,
+          note_vi: null,
+        },
+      },
+    });
+
+    const report1 = makeReportWithText('Lời thoại video thứ nhất.');
+    const report2 = makeReportWithText('Lời thoại video thứ hai.');
+
+    const { rerender, unmount, container } = render(
+      <ForensicsDetailDialog report={report1} title="Mổ xẻ 1" onClose={vi.fn()} />,
+    );
+
+    const dialog = container.querySelector('dialog')!;
+    const scope = within(dialog);
+    await user.click(scope.getByRole('button', { name: /Sao chép/i }));
+    expect(writeTextSpy).toHaveBeenCalledTimes(1);
+
+    // Switch report while first clipboard write is still pending
+    rerender(<ForensicsDetailDialog report={report2} title="Mổ xẻ 2" onClose={vi.fn()} />);
+    resolveFirst();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(scope.queryByText(/Đã sao chép/i)).not.toBeInTheDocument();
+    expect(setTimeoutSpy.mock.calls.filter(([, ms]) => ms === 2200)).toHaveLength(0);
+
+    // Click copy on report2 and unmount while second write is still pending
+    await user.click(scope.getByRole('button', { name: /Sao chép/i }));
+    expect(writeTextSpy).toHaveBeenCalledTimes(2);
+    unmount();
+    resolveSecond();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(setTimeoutSpy.mock.calls.filter(([, ms]) => ms === 2200)).toHaveLength(0);
   });
 });
 

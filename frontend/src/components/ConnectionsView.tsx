@@ -156,7 +156,10 @@ export function ConnectionsView({
   const hasVi = isLangInstalled('vi');
   const missingTinyAsrLangs = ['vi', 'en', 'zh'].filter((code) => !isLangInstalled(code));
   const tinyasrReady = Boolean(tinyasrInfo?.core_ready && (tinyasrInfo.installed_languages?.length ?? 0) > 0);
-  const tinyasrEnabled = tinyasrInfo ? tinyasrInfo.enabled : asrMode !== 'off';
+  const savedAsrMode = settings?.asr_mode ?? tinyasrInfo?.mode;
+  const tinyasrEnabled = savedAsrMode
+    ? savedAsrMode !== 'off'
+    : Boolean(tinyasrInfo?.enabled ?? asrMode !== 'off');
 
   const cards: ToolStatusCard[] = [
     {

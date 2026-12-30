@@ -104,6 +104,7 @@ export function ForensicsDetailDialog({ report, title, onClose }: ForensicsDetai
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const onCloseRef = useRef(onClose);
   const copyTimerRef = useRef<number | null>(null);
+  const copySeqRef = useRef(0);
   const lastCopyMsgRef = useRef('');
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [copyMessage, setCopyMessage] = useState('');
@@ -115,6 +116,7 @@ export function ForensicsDetailDialog({ report, title, onClose }: ForensicsDetai
   }, [onClose]);
 
   useEffect(() => {
+    copySeqRef.current += 1;
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -125,6 +127,7 @@ export function ForensicsDetailDialog({ report, title, onClose }: ForensicsDetai
 
   useEffect(() => {
     return () => {
+      copySeqRef.current += 1;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -134,6 +137,7 @@ export function ForensicsDetailDialog({ report, title, onClose }: ForensicsDetai
 
   const handleCopyTranscript = async (text: string) => {
     if (!text.trim()) return;
+    const seq = ++copySeqRef.current;
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -147,12 +151,14 @@ export function ForensicsDetailDialog({ report, title, onClose }: ForensicsDetai
         ok = false;
       }
     }
+    if (copySeqRef.current !== seq) return;
     const baseMsg = ok ? 'Đã sao chép' : 'Không thể sao chép';
     const nextMsg = baseMsg === lastCopyMsgRef.current ? `${baseMsg}\u00A0` : baseMsg;
     lastCopyMsgRef.current = nextMsg;
     setCopyState(ok ? 'copied' : 'failed');
     setCopyMessage(nextMsg);
     copyTimerRef.current = window.setTimeout(() => {
+      if (copySeqRef.current !== seq) return;
       setCopyState('idle');
       setCopyMessage('');
       copyTimerRef.current = null;
