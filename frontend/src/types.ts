@@ -137,6 +137,61 @@ export interface SfxHit {
   near_cut: boolean;
 }
 
+export type AsrMode = 'parallel' | 'fast_offload' | 'off';
+
+export type AsrStatus =
+  | 'ok'
+  | 'no_speech'
+  | 'model_not_installed'
+  | 'unsupported_language'
+  | 'disabled'
+  | 'error';
+
+export interface TranscriptSegment {
+  start_sec: number;
+  end_sec: number;
+  text: string;
+}
+
+export interface SpeechTranscript {
+  engine: string;
+  status: AsrStatus;
+  detected_language: string | null;
+  language_confidence: number | null;
+  full_text: string;
+  segments: TranscriptSegment[];
+  word_count: number;
+  words_per_sec: number | null;
+  asr_ms: number;
+  note_vi: string | null;
+}
+
+export interface OutputTranscriptComparison {
+  status: AsrStatus;
+  detected_language: string | null;
+  language_confidence: number | null;
+  full_text: string;
+  script_coverage_ratio: number | null;
+  policy_warnings_vi: string[];
+  note_vi: string | null;
+}
+
+export interface TinyAsrLanguageStatus {
+  code: string;
+  label: string;
+  installed: boolean;
+  size_mb: number;
+}
+
+export interface TinyAsrPreflight {
+  enabled: boolean;
+  mode: AsrMode;
+  models_dir: string;
+  core_ready: boolean;
+  installed_languages: string[];
+  available_languages: TinyAsrLanguageStatus[];
+}
+
 export interface AudioForensics {
   duration_sec: number;
   rms_dbfs: number;
@@ -149,6 +204,7 @@ export interface AudioForensics {
   beat_times_sec: number[];
   beat_sync_ratio: number | null;
   sfx_hits: SfxHit[];
+  transcript?: SpeechTranscript | null;
 }
 
 export interface ForensicShot {
@@ -164,6 +220,7 @@ export interface ForensicShot {
   has_speech: boolean;
   rms_dbfs: number | null;
   peak_frame_sec: number;
+  spoken_text?: string | null;
 }
 
 export interface VideoForensicsReport {
@@ -191,7 +248,9 @@ export type AnomalyCode =
   | 'silent_speech_clip'
   | 'pacing_drift'
   | 'camera_mismatch'
-  | 'no_audio';
+  | 'no_audio'
+  | 'speech_language_mismatch'
+  | 'script_drift';
 export type AnomalySeverity = 'info' | 'warn';
 
 export interface ShotComparisonRow {
@@ -204,6 +263,8 @@ export interface ShotComparisonRow {
   rms_dbfs: number | null;
   status: ShotMatchStatus;
   note_vi: string;
+  spoken_text?: string | null;
+  spoken_match_ratio?: number | null;
 }
 
 export interface ForensicAnomaly {
@@ -227,6 +288,7 @@ export interface RemakeComparisonReport {
   output_speech_ratio: number | null;
   shot_rows: ShotComparisonRow[];
   anomalies: ForensicAnomaly[];
+  output_transcript?: OutputTranscriptComparison | null;
 }
 
 export interface TrendFormula {
@@ -418,6 +480,7 @@ export interface AppSettings {
   default_video_model: VideoModel;
   agy_model: string;
   default_voice_id: string;
+  asr_mode?: AsrMode;
   burn_subtitles?: boolean;
   bgm_enabled: boolean;
   bgm_filename: string | null;
@@ -458,8 +521,10 @@ export interface PreflightResult {
   };
   edge_tts?: { installed: boolean };
   forensics_engine?: { installed: boolean; mode?: string };
+  tinyasr?: TinyAsrPreflight;
   rea_video: ToolCheck;
   installed_tools?: string[];
+  installed_asr_models?: string[];
   settings: AppSettings;
 }
 
