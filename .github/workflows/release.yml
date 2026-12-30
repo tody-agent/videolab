@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.2)"
+        description: "Release tag (e.g. v0.3.0)"
         required: false
-        default: "v0.2.2"
+        default: "v0.3.0"
 
 permissions:
   contents: write
@@ -177,7 +177,7 @@ jobs:
           - **Khởi động tức thì (< 0.3s)** bằng cửa sổ OS WebView gốc (`WKWebView` / `WebView2`) — **không cần mở Google Chrome, không cần Python/.venv**.
           - **Tích hợp sẵn `ffmpeg` & `ffprobe` tĩnh (b6.1.1)** trong gói cài đặt — tải file `.mp4` và chạy **Demo nhanh** ngay lập tức mà không cần cài đặt thêm công cụ video.
           - **Video tự có sẵn âm thanh gốc** từ `omni-1.2` / `veo-lite` — **không cần cài đặt `edge-tts`**, ghép video 1-pass tốc độ cao qua phần cứng GPU.
-          - **Mới trong `v${VERSION}`:** Sửa lỗi nhận diện trạng thái đăng nhập `gflow-cli` (`cookies_present: True`), tự động nạp `PATH` từ Login Shell trên macOS `.app`, và tích hợp nút **Tự động cài công cụ thiếu** (`ffmpeg`, `ffprobe`, `yt-dlp`) + **Đăng nhập Google Flow** 1-click ngay trong tab **Kết nối & Tín dụng** (không cần Homebrew hay mở Terminal).
+          - **Mới trong `v${VERSION}`:** Tích hợp động cơ **Mổ xẻ & Đối chiếu Video Thuần Rust (`forensics-rs` / `crates/videolab-forensics`, 0 thư viện C/C++ `*-sys`)** chạy ngầm hai đầu — tự đo cảnh/chuyển cảnh, quỹ đạo camera, độ nét vùng an toàn TikTok và âm thanh DSP (`rustfft` BPM/thoại/SFX) cho video mẫu lẫn bản remake (0 credit phát sinh), kèm 2 hộp thoại `<dialog>` mở khi cần (**Xem mổ xẻ chi tiết** ở Bước 2 / Kho Xu Hướng và **Đối chiếu với video mẫu** + nút **Sửa Cảnh X** ở Bước 4) và gia cố bảo mật subprocess/cache. Xem chi tiết tại `CHANGELOG.md`.
 
           ### Chọn file tải về
           | Nền tảng | File cài đặt | Cách dùng |

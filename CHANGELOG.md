@@ -4,6 +4,8 @@ Mọi thay đổi đáng chú ý của **VideoLab Studio** được ghi nhận t
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
 ### Thêm mới (Added)
 - **Crate thuần Rust `crates/videolab-forensics` (`forensics-rs`, PR [#3](https://github.com/tody-agent/videolab/pull/3)):**
   - **100% Pure Rust (0 thư viện C/C++ `*-sys`):** Chỉ dùng `serde`, `serde_json`, `rustfft`, `which` (`tempfile` cho test), giữ nguyên quy trình cross-compile macOS Universal trên Linux và Windows x64.
