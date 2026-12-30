@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { resolveApiUrl } from '../api/client';
 import type { LessonCard, NarrativeBeat, RunDetail } from '../types';
+import { ForensicsDetailDialog } from './ForensicsDetailDialog';
 import { ArrowRightIcon, CheckCircleIcon } from './Icons';
 
 interface Step2LearnProps {
@@ -18,6 +19,11 @@ const DEFAULT_FALLBACK_BEATS: NarrativeBeat[] = [
 
 export function Step2Learn({ run, onGoToStep3, onOpenLibrary }: Step2LearnProps) {
   const [selectedBeatIdx, setSelectedBeatIdx] = useState(0);
+  const [showForensics, setShowForensics] = useState(false);
+
+  useEffect(() => {
+    setShowForensics(false);
+  }, [run.id]);
 
   const beats = run.narrative_beats.length > 0 ? run.narrative_beats.slice(0, 4) : DEFAULT_FALLBACK_BEATS;
   const activeBeat = beats[Math.min(selectedBeatIdx, beats.length - 1)];
@@ -183,16 +189,40 @@ export function Step2Learn({ run, onGoToStep3, onOpenLibrary }: Step2LearnProps)
                 ? `Công thức: ${run.formula.title} · nhịp ${run.formula.pacing_sec_per_cut.toFixed(1)}s/cảnh`
                 : 'Kết quả học sẽ tự động dùng làm tham khảo cho các lượt chạy sau.'}
             </span>
-            <button
-              type="button"
-              onClick={onOpenLibrary}
-              style={{ color: 'var(--tint)', fontWeight: 600, whiteSpace: 'nowrap' }}
-            >
-              Xem Kho →
-            </button>
+            <div className="step2-footer-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ height: 30, fontSize: 12 }}
+                disabled={!run.source_forensics}
+                title={
+                  run.source_forensics
+                    ? 'Xem báo cáo mổ xẻ chi tiết video mẫu'
+                    : run.active
+                      ? 'Đang đo thông số kỹ thuật...'
+                      : 'Chưa có dữ liệu mổ xẻ cho lượt chạy này'
+                }
+                onClick={() => setShowForensics(true)}
+              >
+                {run.active && !run.source_forensics ? 'Đang đo thông số...' : 'Xem mổ xẻ chi tiết'}
+              </button>
+              <button
+                type="button"
+                onClick={onOpenLibrary}
+                style={{ color: 'var(--tint)', fontWeight: 600, whiteSpace: 'nowrap' }}
+              >
+                Xem Kho →
+              </button>
+            </div>
           </div>
         </div>
       </div>
+
+      <ForensicsDetailDialog
+        report={showForensics ? (run.source_forensics ?? null) : null}
+        title="Mổ xẻ chi tiết video mẫu"
+        onClose={() => setShowForensics(false)}
+      />
     </section>
   );
 }

@@ -14,6 +14,7 @@ import {
   EditIcon,
   XCircleIcon,
 } from './Icons';
+import { RemakeCompareDialog } from './RemakeCompareDialog';
 
 interface Step4AuditExportProps {
   run: RunDetail;
@@ -37,10 +38,15 @@ export function Step4AuditExport({
   onJumpToShot,
 }: Step4AuditExportProps) {
   const [warningConfirmed, setWarningConfirmed] = useState(false);
+  const [showCompare, setShowCompare] = useState(false);
 
   useEffect(() => {
     setWarningConfirmed(false);
   }, [run.id, run.status]);
+
+  useEffect(() => {
+    setShowCompare(false);
+  }, [run.id]);
 
   const qa2 = run.qa2_result;
   const hardBlocked = run.status === 'policy_blocked' || Boolean(qa2?.hard_blocked);
@@ -218,6 +224,36 @@ export function Step4AuditExport({
           ))}
         </ul>
 
+        <div className="forensics-compare-bar">
+          <button
+            type="button"
+            className="btn-secondary"
+            style={{ height: 32, fontSize: 12.5, gap: 8 }}
+            disabled={!run.forensics_comparison}
+            title={
+              run.forensics_comparison
+                ? 'Xem báo cáo đối chiếu nhịp cắt, máy quay và âm thanh'
+                : 'Chưa có dữ liệu đối chiếu với video mẫu'
+            }
+            onClick={() => setShowCompare(true)}
+          >
+            <span>Đối chiếu với video mẫu</span>
+            {run.forensics_comparison && (
+              <span
+                className={`pill tabular-nums ${
+                  run.forensics_comparison.overall_match_score >= 80
+                    ? 'pill-green'
+                    : run.forensics_comparison.overall_match_score >= 60
+                      ? 'pill-amber'
+                      : 'pill-red'
+                }`}
+              >
+                {run.forensics_comparison.overall_match_score}%
+              </span>
+            )}
+          </button>
+        </div>
+
         {qa2 && qa2.flagged_shot_indices.length > 0 && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12 }}>
             <span style={{ color: 'var(--ink-secondary)' }}>Sửa nhanh:</span>
@@ -329,6 +365,12 @@ export function Step4AuditExport({
           </div>
         </div>
       </div>
+
+      <RemakeCompareDialog
+        comparison={showCompare ? (run.forensics_comparison ?? null) : null}
+        onClose={() => setShowCompare(false)}
+        onJumpToShot={onJumpToShot}
+      />
     </section>
   );
 }

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { toggleQaRule } from '../api/client';
 import type { QaFixRule, TrendFormula } from '../types';
+import { ForensicsDetailDialog } from './ForensicsDetailDialog';
 import { SearchIcon } from './Icons';
 
 interface TrendLibraryViewProps {
@@ -23,6 +24,7 @@ export function TrendLibraryView({
   const [query, setQuery] = useState('');
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [ruleError, setRuleError] = useState<string | null>(null);
+  const [inspectingFormula, setInspectingFormula] = useState<TrendFormula | null>(null);
 
   const normalizedQ = query.trim().toLocaleLowerCase('vi');
   const filteredFormulas = formulas.filter((f) => {
@@ -131,14 +133,26 @@ export function TrendLibraryView({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      style={{ height: 32, fontSize: 12.5 }}
-                      onClick={() => onApplyFormula(formula)}
-                    >
-                      Áp dụng vào Bước 1
-                    </button>
+                    <div className="formula-card-actions">
+                      {formula.forensics != null && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ height: 32, fontSize: 12.5 }}
+                          onClick={() => setInspectingFormula(formula)}
+                        >
+                          Chi tiết mổ xẻ
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ height: 32, fontSize: 12.5, flex: 1 }}
+                        onClick={() => onApplyFormula(formula)}
+                      >
+                        Áp dụng vào Bước 1
+                      </button>
+                    </div>
                   </article>
                 ))}
               </div>
@@ -190,6 +204,12 @@ export function TrendLibraryView({
           </div>
         </div>
       )}
+
+      <ForensicsDetailDialog
+        report={inspectingFormula?.forensics ?? null}
+        title={inspectingFormula ? `Mổ xẻ: ${inspectingFormula.title}` : 'Chi tiết mổ xẻ'}
+        onClose={() => setInspectingFormula(null)}
+      />
     </section>
   );
 }
