@@ -6,7 +6,7 @@ import type {
   ShotMatchStatus,
 } from '../types';
 import { CAMERA_LABELS } from './ForensicsDetailDialog';
-import { AlertIcon, CheckCircleIcon, EditIcon, XCircleIcon, XIcon } from './Icons';
+import { AlertIcon, CheckCircleIcon, EditIcon, InfoIcon, XCircleIcon, XIcon } from './Icons';
 
 const COMPARED_AGAINST_LABELS: Record<ComparedAgainst, string> = {
   source_video: 'Video mẫu',
@@ -145,7 +145,7 @@ export function RemakeCompareDialog({
         {
           label: 'Chuyển động máy',
           score: comparison.camera_motion_score,
-          detail: `${comparison.shot_rows.filter((r) => r.status === 'match').length}/${comparison.shot_rows.length} cảnh khớp xu hướng máy quay`,
+          detail: `${comparison.shot_rows.filter((r) => r.status === 'match').length}/${comparison.shot_rows.length} cảnh khớp tổng thể`,
         },
         {
           label: 'Âm thanh',
@@ -237,7 +237,7 @@ export function RemakeCompareDialog({
                       <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 3 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                           <span className={`pill ${anomaly.severity === 'warn' ? 'pill-amber' : 'pill-tint'}`}>
-                            {anomaly.severity === 'warn' ? <AlertIcon size={12} /> : <CheckCircleIcon size={12} />}
+                            {anomaly.severity === 'warn' ? <AlertIcon size={12} /> : <InfoIcon size={12} />}
                             <span>{ANOMALY_CODE_LABELS[anomaly.code] ?? anomaly.code}</span>
                           </span>
                           {anomaly.shot_index !== null && (

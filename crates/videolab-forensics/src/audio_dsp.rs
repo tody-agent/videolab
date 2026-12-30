@@ -463,7 +463,7 @@ fn detect_music_and_beats(
     }
 
     let autocorr_at = |lag: usize| -> f64 {
-        if lag == 0 || lag >= n {
+        if lag == 0 || lag >= n || n - lag < 16 {
             return 0.0;
         }
         let m = n - lag;

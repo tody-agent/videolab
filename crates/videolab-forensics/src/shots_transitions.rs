@@ -540,18 +540,23 @@ pub fn detect_shots_and_transitions(
     duration_sec: f64,
     known_boundaries: Option<&[(f64, f64)]>,
 ) -> Vec<(usize, f64, f64, TransitionKind)> {
+    let safe_dur = sanitize_ts(duration_sec);
     if let Some(bounds) = known_boundaries {
         if !bounds.is_empty() {
             return bounds
                 .iter()
                 .enumerate()
                 .map(|(idx, &(raw_start, raw_end))| {
-                    let start = sanitize_ts(raw_start);
-                    let end = if raw_end.is_finite() {
+                    let mut start = sanitize_ts(raw_start);
+                    let mut end = if raw_end.is_finite() {
                         raw_end.max(start)
                     } else {
                         start
                     };
+                    if safe_dur > 0.0 {
+                        start = start.min(safe_dur);
+                        end = end.min(safe_dur).max(start);
+                    }
                     let kind = if idx == 0 {
                         TransitionKind::Start
                     } else {
@@ -562,8 +567,6 @@ pub fn detect_shots_and_transitions(
                 .collect();
         }
     }
-
-    let safe_dur = sanitize_ts(duration_sec);
     if thumbs.is_empty() {
         return if safe_dur > 0.0 {
             vec![(0, 0.0, safe_dur, TransitionKind::Start)]
@@ -993,5 +996,18 @@ mod tests {
         for s in &shots {
             assert!(s.1.is_finite() && s.2.is_finite() && s.2 >= s.1 && s.1 >= 0.0);
         }
+    }
+
+    #[test]
+    fn test_known_boundaries_clamped_to_duration_sec() {
+        let bounds = [(2.0, 240.0), (200.0, 240.0)];
+        let shots = detect_shots_and_transitions(&[], 180.0, Some(&bounds));
+        assert_eq!(shots.len(), 2);
+        assert_eq!(shots[0], (0, 2.0, 180.0, TransitionKind::Start));
+        assert_eq!(shots[1], (1, 180.0, 180.0, TransitionKind::HardCut));
+
+        // When duration_sec is 0.0, do not collapse known boundaries.
+        let unclamped = detect_shots_and_transitions(&[], 0.0, Some(&[(2.0, 10.0)]));
+        assert_eq!(unclamped, vec![(0, 2.0, 10.0, TransitionKind::Start)]);
     }
 }

@@ -68,6 +68,21 @@ fn camera_pair_score(src: CameraMotionKind, out: CameraMotionKind) -> f64 {
     }
 }
 
+fn camera_label_vi(kind: CameraMotionKind) -> &'static str {
+    match kind {
+        CameraMotionKind::Static => "Tĩnh",
+        CameraMotionKind::PushIn => "Đẩy vào",
+        CameraMotionKind::PullOut => "Kéo ra",
+        CameraMotionKind::PanLeft => "Lia trái",
+        CameraMotionKind::PanRight => "Lia phải",
+        CameraMotionKind::TiltUp => "Ngước lên",
+        CameraMotionKind::TiltDown => "Cúi xuống",
+        CameraMotionKind::Handheld => "Cầm tay",
+        CameraMotionKind::KenBurnsStill => "Zoom ảnh tĩnh",
+        CameraMotionKind::Unknown => "Chưa rõ",
+    }
+}
+
 fn map_camera_angle_keyword(angle: &str) -> Option<CameraMotionKind> {
     let lower = angle.trim().to_lowercase();
     if lower.is_empty() {
@@ -337,9 +352,10 @@ fn compare_against_report(
                 cam_score = 0.0;
                 status = ShotMatchStatus::Drift;
                 let msg = format!(
-                    "Cảnh {} gần như đứng hình (trùng khung {:.0}%) dù tham chiếu có chuyển động {sc:?}.",
-                    out_shot.shot_index,
-                    out_shot.dup_frame_ratio * 100.0
+                    "Cảnh {} gần như đứng hình (trùng khung {:.0}%) dù tham chiếu có chuyển động {}.",
+                    out_shot.shot_index + 1,
+                    out_shot.dup_frame_ratio * 100.0,
+                    camera_label_vi(sc)
                 );
                 anomalies.push(ForensicAnomaly {
                     code: AnomalyCode::FrozenClip,
@@ -353,8 +369,10 @@ fn compare_against_report(
                 if cam_score < 0.50 {
                     status = ShotMatchStatus::Drift;
                     let msg = format!(
-                        "Chuyển động máy cảnh {} lệch ({:?} so với {:?}).",
-                        out_shot.shot_index, out_shot.camera.kind, sc
+                        "Chuyển động máy cảnh {} lệch ({} so với {}).",
+                        out_shot.shot_index + 1,
+                        camera_label_vi(out_shot.camera.kind),
+                        camera_label_vi(sc)
                     );
                     anomalies.push(ForensicAnomaly {
                         code: AnomalyCode::CameraMismatch,
@@ -366,8 +384,9 @@ fn compare_against_report(
                 } else if cam_score < 0.85 && status == ShotMatchStatus::Match {
                     status = ShotMatchStatus::Warn;
                     notes.push(format!(
-                        "Máy quay gần cùng nhóm ({:?} / {:?}).",
-                        out_shot.camera.kind, sc
+                        "Máy quay gần cùng nhóm ({} / {}).",
+                        camera_label_vi(out_shot.camera.kind),
+                        camera_label_vi(sc)
                     ));
                 }
             }
@@ -398,14 +417,14 @@ fn compare_against_report(
                 .map(|p| p.has_script)
                 .unwrap_or_else(|| src_shot.is_some_and(|s| s.has_speech));
         if expects_speech {
-            expected_speech_count += 1;
             if let Some(db) = rms {
+                expected_speech_count += 1;
                 if db < SILENT_SPEECH_RMS_THRESHOLD {
                     silent_speech_count += 1;
                     status = ShotMatchStatus::Drift;
                     let msg = format!(
                         "Cảnh {} có thoại nhưng mức âm gốc quá nhỏ ({db:.1} dBFS).",
-                        out_shot.shot_index
+                        out_shot.shot_index + 1
                     );
                     anomalies.push(ForensicAnomaly {
                         code: AnomalyCode::SilentSpeechClip,
@@ -532,9 +551,10 @@ fn compare_against_planned(
                 cam_score = 0.0;
                 status = ShotMatchStatus::Drift;
                 let msg = format!(
-                    "Cảnh {} gần như đứng hình (trùng khung {:.0}%) dù kế hoạch yêu cầu {sc:?}.",
-                    out_shot.shot_index,
-                    out_shot.dup_frame_ratio * 100.0
+                    "Cảnh {} gần như đứng hình (trùng khung {:.0}%) dù kế hoạch yêu cầu {}.",
+                    out_shot.shot_index + 1,
+                    out_shot.dup_frame_ratio * 100.0,
+                    camera_label_vi(sc)
                 );
                 anomalies.push(ForensicAnomaly {
                     code: AnomalyCode::FrozenClip,
@@ -548,8 +568,10 @@ fn compare_against_planned(
                 if cam_score < 0.50 {
                     status = ShotMatchStatus::Drift;
                     let msg = format!(
-                        "Chuyển động máy cảnh {} lệch kế hoạch ({:?} so với {:?}).",
-                        out_shot.shot_index, out_shot.camera.kind, sc
+                        "Chuyển động máy cảnh {} lệch kế hoạch ({} so với {}).",
+                        out_shot.shot_index + 1,
+                        camera_label_vi(out_shot.camera.kind),
+                        camera_label_vi(sc)
                     );
                     anomalies.push(ForensicAnomaly {
                         code: AnomalyCode::CameraMismatch,
@@ -561,8 +583,9 @@ fn compare_against_planned(
                 } else if cam_score < 0.85 && status == ShotMatchStatus::Match {
                     status = ShotMatchStatus::Warn;
                     notes.push(format!(
-                        "Máy quay gần cùng nhóm ({:?} / {:?}).",
-                        out_shot.camera.kind, sc
+                        "Máy quay gần cùng nhóm ({} / {}).",
+                        camera_label_vi(out_shot.camera.kind),
+                        camera_label_vi(sc)
                     ));
                 }
             }
@@ -596,7 +619,7 @@ fn compare_against_planned(
                     status = ShotMatchStatus::Drift;
                     let msg = format!(
                         "Cảnh {} có thoại nhưng mức âm gốc quá nhỏ ({db:.1} dBFS).",
-                        out_shot.shot_index
+                        out_shot.shot_index + 1
                     );
                     anomalies.push(ForensicAnomaly {
                         code: AnomalyCode::SilentSpeechClip,
@@ -983,5 +1006,188 @@ mod tests {
             .anomalies
             .iter()
             .any(|a| a.code == AnomalyCode::SilentSpeechClip && a.shot_index == Some(0)));
+    }
+
+    #[test]
+    fn test_compare_remake_vietnamese_labels_and_one_based_shot_index() {
+        let audio = AudioForensics {
+            duration_sec: 4.5,
+            rms_dbfs: -20.0,
+            peak_dbfs: -3.0,
+            silent_ratio: 0.1,
+            speech_ratio: 0.6,
+            voice_segments: Vec::new(),
+            music_present: false,
+            bpm: None,
+            beat_times_sec: Vec::new(),
+            beat_sync_ratio: None,
+            sfx_hits: Vec::new(),
+        };
+        let src = make_report(
+            vec![
+                make_shot(0, 0.0, 1.5, CameraMotionKind::PushIn, 0.1, Some(-20.0), true),
+                make_shot(1, 1.5, 3.0, CameraMotionKind::PushIn, 0.1, Some(-20.0), false),
+                make_shot(2, 3.0, 4.5, CameraMotionKind::PushIn, 0.1, Some(-20.0), false),
+            ],
+            true,
+            Some(audio.clone()),
+        );
+        let out = make_report(
+            vec![
+                make_shot(0, 0.0, 1.5, CameraMotionKind::Static, 0.96, Some(-60.0), false),
+                make_shot(1, 1.5, 3.0, CameraMotionKind::PanLeft, 0.1, Some(-20.0), false),
+                make_shot(
+                    2,
+                    3.0,
+                    4.5,
+                    CameraMotionKind::KenBurnsStill,
+                    0.1,
+                    Some(-20.0),
+                    false,
+                ),
+            ],
+            true,
+            Some(audio),
+        );
+        let ctx = CompareContext {
+            planned_shots: &[],
+            voice_preset: "vi_female_natural",
+            bgm_enabled: false,
+            raw_clip_rms_dbfs: &[],
+        };
+        let cmp = compare_remake(ReferenceTarget::SourceVideo(&src), &out, &ctx);
+        let all_text: String = cmp
+            .anomalies
+            .iter()
+            .map(|a| a.message_vi.as_str())
+            .chain(cmp.shot_rows.iter().map(|r| r.note_vi.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("Cảnh 1"), "missing Cảnh 1 in:\n{all_text}");
+        assert!(
+            all_text.contains("Đẩy vào"),
+            "missing Đẩy vào in:\n{all_text}"
+        );
+        assert!(
+            all_text.contains("Lia trái"),
+            "missing Lia trái in:\n{all_text}"
+        );
+        assert!(
+            !all_text.contains("Cảnh 0") && !all_text.contains("cảnh 0"),
+            "found 0-based Cảnh 0 in:\n{all_text}"
+        );
+        for debug_name in ["PushIn", "PanLeft", "KenBurnsStill", "Static"] {
+            assert!(
+                !all_text.contains(debug_name),
+                "found raw Debug enum {debug_name} in:\n{all_text}"
+            );
+        }
+
+        // Also verify compare_against_planned emits 1-based Cảnh 1 and Vietnamese labels.
+        let planned = [
+            PlannedShotRef {
+                shot_index: 0,
+                duration_sec: 1.5,
+                camera_angle: "push in".to_string(),
+                has_script: true,
+            },
+            PlannedShotRef {
+                shot_index: 1,
+                duration_sec: 1.5,
+                camera_angle: "push in".to_string(),
+                has_script: false,
+            },
+        ];
+        let planned_out = make_report(out.shots[..2].to_vec(), true, src.audio.clone());
+        let planned_cmp = compare_remake(ReferenceTarget::PlannedShots(&planned), &planned_out, &ctx);
+        let planned_text: String = planned_cmp
+            .anomalies
+            .iter()
+            .map(|a| a.message_vi.as_str())
+            .chain(planned_cmp.shot_rows.iter().map(|r| r.note_vi.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            planned_text.contains("Cảnh 1") && planned_text.contains("Đẩy vào"),
+            "missing Vietnamese labels in planned comparison:\n{planned_text}"
+        );
+        assert!(
+            !planned_text.contains("Cảnh 0")
+                && !planned_text.contains("cảnh 0")
+                && !planned_text.contains("PushIn")
+                && !planned_text.contains("PanLeft"),
+            "found raw index or Debug enum in planned comparison:\n{planned_text}"
+        );
+    }
+
+    #[test]
+    fn test_compare_remake_unmeasured_speech_does_not_dilute_silent_penalty() {
+        let audio = AudioForensics {
+            duration_sec: 3.0,
+            rms_dbfs: -20.0,
+            peak_dbfs: -3.0,
+            silent_ratio: 0.1,
+            speech_ratio: 0.6,
+            voice_segments: Vec::new(),
+            music_present: false,
+            bpm: None,
+            beat_times_sec: Vec::new(),
+            beat_sync_ratio: None,
+            sfx_hits: Vec::new(),
+        };
+        let two_src = make_report(
+            vec![
+                make_shot(0, 0.0, 1.5, CameraMotionKind::Static, 0.1, Some(-20.0), true),
+                make_shot(1, 1.5, 3.0, CameraMotionKind::Static, 0.1, Some(-20.0), true),
+            ],
+            true,
+            Some(audio.clone()),
+        );
+        let two_out = make_report(
+            vec![
+                make_shot(0, 0.0, 1.5, CameraMotionKind::Static, 0.1, Some(-20.0), true),
+                make_shot(1, 1.5, 3.0, CameraMotionKind::Static, 0.1, Some(-20.0), true),
+            ],
+            true,
+            Some(audio.clone()),
+        );
+        let planned_two = [
+            PlannedShotRef {
+                shot_index: 0,
+                duration_sec: 1.5,
+                camera_angle: "static".to_string(),
+                has_script: true,
+            },
+            PlannedShotRef {
+                shot_index: 1,
+                duration_sec: 1.5,
+                camera_angle: "static".to_string(),
+                has_script: true,
+            },
+        ];
+
+        // 1 silent + 1 unmeasured (None) must yield ok_ratio = 0.0 (same as 1 silent + 0 ok).
+        let unmeasured_ctx = CompareContext {
+            planned_shots: &planned_two,
+            voice_preset: "vi_female_natural",
+            bgm_enabled: true,
+            raw_clip_rms_dbfs: &[Some(-58.0), None],
+        };
+        let unmeasured_cmp =
+            compare_remake(ReferenceTarget::SourceVideo(&two_src), &two_out, &unmeasured_ctx);
+
+        // Compare against 2 measured shots where 1 is silent and 1 is audible (ok_ratio = 0.5).
+        let diluted_ctx = CompareContext {
+            planned_shots: &planned_two,
+            voice_preset: "vi_female_natural",
+            bgm_enabled: true,
+            raw_clip_rms_dbfs: &[Some(-58.0), Some(-22.0)],
+        };
+        let diluted_cmp =
+            compare_remake(ReferenceTarget::SourceVideo(&two_src), &two_out, &diluted_ctx);
+
+        // Expected: (0.45 * 1.0 + 0.35 * 0.0) / 0.80 = 0.5625 -> 56 (NOT (0.45 + 0.175) / 0.80 = 78).
+        assert_eq!(unmeasured_cmp.audio_score, Some(56));
+        assert_eq!(diluted_cmp.audio_score, Some(78));
     }
 }

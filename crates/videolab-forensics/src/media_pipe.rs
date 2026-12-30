@@ -11,6 +11,7 @@ use serde_json::Value;
 
 pub const MAX_ANALYSIS_SEC: f64 = 180.0;
 pub const MAX_STREAM_WIDTH: u32 = 320;
+pub const MAX_STREAM_HEIGHT: u32 = 640;
 pub const MAX_STREAM_FPS: f64 = 12.0;
 pub const AUDIO_SAMPLE_RATE: u32 = 22_050;
 
@@ -381,9 +382,16 @@ fn compute_stream_dimensions(width: u32, height: u32) -> Result<(u32, u32), Stri
     if width == 0 || height == 0 {
         return Err("video dimensions must be non-zero".to_string());
     }
-    let target_w = (width.min(MAX_STREAM_WIDTH) / 2 * 2).max(2);
-    let scaled_h = ((height as f64) * (target_w as f64) / (width as f64)).round() as u32;
-    let target_h = (scaled_h / 2 * 2).max(2);
+    let mut target_w = (width.min(MAX_STREAM_WIDTH) / 2 * 2).max(2);
+    let scaled_h_f64 = (height as f64) * (target_w as f64) / (width as f64);
+    let target_h = if scaled_h_f64 > MAX_STREAM_HEIGHT as f64 {
+        let scale = (MAX_STREAM_HEIGHT as f64) / scaled_h_f64;
+        target_w = (((target_w as f64) * scale).round() as u32 / 2 * 2).max(2);
+        MAX_STREAM_HEIGHT / 2 * 2
+    } else {
+        ((scaled_h_f64.round() as u32) / 2 * 2).max(2)
+    };
+    debug_assert!(target_w <= MAX_STREAM_WIDTH && target_h <= MAX_STREAM_HEIGHT);
     Ok((target_w, target_h))
 }
 
@@ -922,6 +930,18 @@ mod tests {
         assert_eq!(compute_stream_dimensions(1080, 1920).unwrap(), (320, 568));
         assert_eq!(compute_stream_dimensions(181, 321).unwrap(), (180, 318));
         assert_eq!(compute_stream_dimensions(1, 1).unwrap(), (2, 2));
+        for (w, h) in [(1, 65_536), (320, 1_000), (65_536, 1), (1, u32::MAX)] {
+            let (tw, th) = compute_stream_dimensions(w, h).unwrap();
+            assert!(
+                (2..=MAX_STREAM_WIDTH).contains(&tw) && (2..=MAX_STREAM_HEIGHT).contains(&th),
+                "dimensions out of bounds for {w}x{h}: ({tw}, {th})"
+            );
+            assert!(
+                tw.is_multiple_of(2) && th.is_multiple_of(2),
+                "dimensions must be even for {w}x{h}: ({tw}, {th})"
+            );
+        }
+        assert_eq!(compute_stream_dimensions(1, 65_536).unwrap(), (2, 640));
         assert!(compute_stream_dimensions(0, 100).is_err());
     }
 

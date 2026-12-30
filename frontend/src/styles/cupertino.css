@@ -1598,6 +1598,12 @@ dialog.forensics-dialog:modal {
   font-weight: 600;
 }
 
+.forensics-table thead th:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 3;
+}
+
 .forensics-table tbody th {
   position: sticky;
   inset-inline-start: 0;
@@ -1636,7 +1642,7 @@ dialog.forensics-dialog:modal {
     margin: 8px;
     border: 1px solid var(--hairline-strong);
     border-radius: 10px;
-    overflow: hidden;
+    overflow: clip;
     background: var(--surface);
   }
 

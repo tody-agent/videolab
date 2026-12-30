@@ -127,6 +127,16 @@ export function XCircleIcon({ size = 15, ...props }: IconProps & { size?: number
   );
 }
 
+export function InfoIcon({ size = 15, ...props }: IconProps & { size?: number }) {
+  return (
+    <svg {...base(size)} {...props}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 11.2v4.8" />
+      <path d="M12 8h.01" />
+    </svg>
+  );
+}
+
 export function XIcon({ size = 14, ...props }: IconProps & { size?: number }) {
   return (
     <svg {...base(size)} {...props}>

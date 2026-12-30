@@ -2283,6 +2283,16 @@ impl PipelineOrchestrator {
                     output_srt: Some(Some(final_srt.to_string_lossy().to_string())),
                     output_ass: Some(Some(final_ass.to_string_lossy().to_string())),
                     exported: Some(false),
+                    output_forensics: if staged_forensics.is_none() {
+                        Some(None)
+                    } else {
+                        None
+                    },
+                    forensics_comparison: if staged_forensics.is_none() {
+                        Some(None)
+                    } else {
+                        None
+                    },
                     ..Default::default()
                 },
             )?;
@@ -2633,7 +2643,7 @@ impl PipelineOrchestrator {
         bgm_enabled: bool,
         skipped_ingest: bool,
     ) -> Option<RemakeComparisonReport> {
-        let (output_report, comparison) = self
+        let Some((output_report, comparison)) = self
             .compute_output_forensics(
                 run_id,
                 final_mp4,
@@ -2646,7 +2656,20 @@ impl PipelineOrchestrator {
                 bgm_enabled,
                 skipped_ingest,
             )
-            .await?;
+            .await
+        else {
+            if let Err(e) = self.db.update_run(
+                run_id,
+                RunPatch {
+                    output_forensics: Some(None),
+                    forensics_comparison: Some(None),
+                    ..Default::default()
+                },
+            ) {
+                tracing::warn!(run_id, "failed clearing stale output_forensics: {e}");
+            }
+            return None;
+        };
         self.store_and_emit_output_forensics(run_id, &output_report, &comparison, "running");
         Some(comparison)
     }
@@ -2844,5 +2867,86 @@ mod tests {
         assert_eq!(out_events[0].status.as_deref(), Some("running"));
         assert_eq!(out_events[1].status.as_deref(), Some("completed"));
         assert_ne!(out_events[1].status.as_deref(), Some("running"));
+    }
+
+    #[tokio::test]
+    async fn test_compute_and_store_output_forensics_clears_stale_reports_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = load_config(Some(tmp.path()));
+        cfg.ensure_dirs().unwrap();
+        let db = Database::open(&cfg.db_path, Some(cfg.characters_dir.clone()), true).unwrap();
+        let agy = AgyClient::new(Some(cfg.cache_dir.join("agy")), "");
+        let gflow = GflowRunner::new(false);
+        let orch = PipelineOrchestrator::new(cfg.clone(), db.clone(), agy, gflow);
+
+        let rec = RunRecord::default();
+        db.create_run(&rec).unwrap();
+
+        let stale_report = VideoForensicsReport {
+            schema_version: 1,
+            duration_sec: 3.0,
+            width: 320,
+            height: 568,
+            fps: 12.0,
+            has_audio: false,
+            truncated: false,
+            shots: Vec::new(),
+            avg_shot_sec: 0.0,
+            transition_counts: HashMap::new(),
+            production_guess: videolab_forensics::ProductionGuess {
+                kind: videolab_forensics::ProductionKind::LiveAction,
+                confidence: 0.8,
+                evidence_vi: Vec::new(),
+            },
+            audio: None,
+            candidate_frames: Vec::new(),
+            analysis_ms: 1,
+            warnings: Vec::new(),
+        };
+        let stale_cmp = RemakeComparisonReport {
+            compared_against: videolab_forensics::ComparedAgainst::SourceVideo,
+            overall_match_score: 90,
+            pacing_score: 90,
+            camera_motion_score: 90,
+            audio_score: None,
+            source_avg_shot_sec: 1.5,
+            output_avg_shot_sec: 1.5,
+            source_bpm: None,
+            output_bpm: None,
+            source_speech_ratio: None,
+            output_speech_ratio: None,
+            shot_rows: Vec::new(),
+            anomalies: Vec::new(),
+        };
+        db.update_run(
+            &rec.id,
+            RunPatch {
+                output_forensics: Some(Some(stale_report)),
+                forensics_comparison: Some(Some(stale_cmp)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let missing_mp4 = tmp.path().join("does-not-exist.mp4");
+        let res = orch
+            .compute_and_store_output_forensics(
+                &rec.id,
+                &missing_mp4,
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                "vi_female_natural",
+                false,
+                false,
+            )
+            .await;
+        assert!(res.is_none());
+
+        let reloaded = db.get_run(&rec.id).unwrap().unwrap();
+        assert!(reloaded.output_forensics.is_none());
+        assert!(reloaded.forensics_comparison.is_none());
     }
 }
